@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: proppulse
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PROPPULSE_PASSCODE
+        sync: false
+      - key: ODDS_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false

@@ -1,0 +1,346 @@
+"""
+PropPulse Live Feeds & Auto-Settlement Engine (Phases 1, 2 & 3)
+- Zero paid odds API keys required: fetches NBA, NFL, NHL scoreboards,
+  Last 10 player game logs, and injury reports from free ESPN + Sleeper endpoints.
+- Optional TheOddsAPI integration if user supplies ODDS_API_KEY (aggressively cached).
+- Free ESPN box-score auto-settlement for pending tickets.
+"""
+from __future__ import annotations
+
+import json
+import math
+import statistics
+import urllib.request
+from datetime import datetime, timezone
+from typing import Any
+
+import db
+
+UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+
+
+def _fetch_json(url: str, timeout: int = 10) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+
+def _round_half(val: float) -> float:
+    return math.floor(val) + 0.5
+
+
+def _prob_to_american(p: float) -> int:
+    p = max(0.05, min(0.95, p))
+    return int(round(-100.0 * p / (1.0 - p))) if p >= 0.5 else int(round(100.0 * (1.0 - p) / p))
+
+
+def fetch_injuries_map(sport: str, league: str) -> dict[str, str]:
+    """Fetch free ESPN injury report keyed by normalized player display name."""
+    cache_key = f"injuries_{league}"
+    cached = db.get_cache(cache_key, max_age_seconds=1800)
+    if cached is not None:
+        return cached
+    out: dict[str, str] = {}
+    try:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/injuries"
+        data = _fetch_json(url, timeout=8)
+        for team_entry in data.get("injuries", []):
+            for item in team_entry.get("injuries", []):
+                ath = item.get("athlete", {})
+                name = (ath.get("displayName") or "").strip().lower()
+                status = (item.get("status") or "").strip()
+                if name and status:
+                    out[name] = status
+    except Exception:
+        pass
+    db.set_cache(cache_key, out)
+    return out
+
+
+def _parse_gamelog(sport: str, league: str, athlete_id: str) -> list[dict[str, Any]]:
+    url = f"https://site.web.api.espn.com/apis/common/v3/sports/{sport}/{league}/athletes/{athlete_id}/gamelog"
+    data = _fetch_json(url, timeout=8)
+    names = data.get("names", [])
+    events_meta = data.get("events", {})
+    rows: list[dict[str, Any]] = []
+    for st in data.get("seasonTypes", []):
+        for cat in st.get("categories", []):
+            for ev in cat.get("events", []):
+                eid = ev.get("eventId")
+                stats = ev.get("stats", [])
+                if len(stats) != len(names):
+                    continue
+                d = dict(zip(names, stats))
+                meta = events_meta.get(eid, {})
+                opp = meta.get("opponent", {}).get("abbreviation", "OPP")
+                at_vs = meta.get("atVs", "vs")
+                dt = (meta.get("gameDate") or "")[:10]
+
+                def g(k: str) -> float:
+                    try:
+                        return float(d.get(k, 0))
+                    except Exception:
+                        return 0.0
+
+                if league == "nba":
+                    mins = g("minutes")
+                    if mins <= 0:
+                        continue
+                    pts, reb, ast = g("points"), g("totalRebounds"), g("assists")
+                    fg3_raw = str(d.get("threePointFieldGoalsMade-threePointFieldGoalsAttempted", "0-0"))
+                    fg3 = float(fg3_raw.split("-")[0]) if "-" in fg3_raw else 0.0
+                    rows.append({"date": dt, "opp": f"{at_vs} {opp}", "PTS": pts, "REB": reb, "AST": ast, "PRA": pts + reb + ast, "3PM": fg3})
+                elif league == "nfl":
+                    rows.append({
+                        "date": dt,
+                        "opp": f"{at_vs} {opp}",
+                        "PASS_YDS": g("passingYards"),
+                        "RUSH_YDS": g("rushingYards"),
+                        "REC_YDS": g("receivingYards"),
+                        "REC": g("receptions"),
+                    })
+                elif league == "nhl":
+                    pts = g("goals") + g("assists")
+                    rows.append({"date": dt, "opp": f"{at_vs} {opp}", "SOG": g("shotsTotal"), "PTS": pts, "G": g("goals"), "A": g("assists")})
+                if len(rows) >= 10:
+                    return list(reversed(rows))
+    return list(reversed(rows))
+
+
+def build_daily_props(include_out: bool = False, force_refresh: bool = False) -> dict[str, Any]:
+    cache_key = f"daily_props_out_{int(include_out)}"
+    if not force_refresh:
+        cached = db.get_cache(cache_key, max_age_seconds=900)
+        if cached:
+            return cached
+
+    leagues = [
+        ("basketball", "nba", 6, 10),
+        ("football", "nfl", 3, 6),
+        ("hockey", "nhl", 5, 8),
+    ]
+    all_games: list[dict[str, Any]] = []
+    all_props: list[dict[str, Any]] = []
+
+    for sport, league, max_games, max_players in leagues:
+        injuries = fetch_injuries_map(sport, league)
+        try:
+            sb = _fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", timeout=10)
+        except Exception:
+            continue
+
+        athletes: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for ev in sb.get("events", [])[:max_games]:
+            comp = ev["competitions"][0]
+            short_name = ev.get("shortName", "")
+            status_detail = comp.get("status", {}).get("type", {}).get("shortDetail", "")
+            all_games.append({
+                "id": ev.get("id"),
+                "league": league.upper(),
+                "matchup": short_name,
+                "time": status_detail,
+            })
+            for c in comp.get("competitors", []):
+                t = c.get("team", {})
+                for ldr in c.get("leaders", []):
+                    for item in ldr.get("leaders", [])[:1]:
+                        ath = item.get("athlete", {})
+                        aid = ath.get("id")
+                        if aid and aid not in seen_ids:
+                            seen_ids.add(aid)
+                            name = ath.get("displayName", "")
+                            inj_status = injuries.get(name.lower(), "")
+                            if not include_out and inj_status.lower() in ("out", "injured reserve", "ir"):
+                                continue
+                            athletes.append({
+                                "id": aid,
+                                "name": name,
+                                "pos": ath.get("position", {}).get("abbreviation", ""),
+                                "team": t.get("abbreviation", ""),
+                                "teamName": t.get("displayName", ""),
+                                "headshot": ath.get("headshot", ""),
+                                "gameId": ev.get("id"),
+                                "matchup": short_name,
+                                "gameTime": status_detail,
+                                "injuryStatus": inj_status,
+                                "league": league.upper(),
+                            })
+
+        for a in athletes[:max_players]:
+            try:
+                logs = _parse_gamelog(sport, league, a["id"])
+            except Exception:
+                continue
+            if len(logs) < 5:
+                continue
+
+            if league == "nba":
+                candidates = [("PTS", "Points", 12.0), ("REB", "Rebounds", 4.5), ("AST", "Assists", 3.5), ("PRA", "Pts+Reb+Ast", 18.0), ("3PM", "3-Pointers", 1.5)]
+            elif league == "nfl":
+                if a["pos"] == "QB":
+                    candidates = [("PASS_YDS", "Passing Yards", 150.0), ("RUSH_YDS", "Rushing Yards", 8.0)]
+                elif a["pos"] == "RB":
+                    candidates = [("RUSH_YDS", "Rushing Yards", 25.0), ("REC_YDS", "Receiving Yards", 10.0)]
+                else:
+                    candidates = [("REC_YDS", "Receiving Yards", 25.0), ("REC", "Receptions", 2.5)]
+            else:
+                candidates = [("SOG", "Shots on Goal", 1.8), ("PTS", "Points", 0.6)]
+
+            for stat_key, stat_label, min_avg in candidates:
+                vals = [g.get(stat_key, 0.0) for g in logs]
+                avg10 = statistics.mean(vals)
+                if avg10 < min_avg:
+                    continue
+                avg5 = statistics.mean(vals[-5:])
+                std10 = statistics.stdev(vals) if len(vals) > 1 else max(1.0, avg10 * 0.25)
+                line = 0.5 if (league == "nhl" and stat_key == "PTS" and avg10 < 1.3) else _round_half(avg10)
+                proj = round(0.6 * avg10 + 0.4 * avg5, 2 if league == "nhl" else 1)
+                mkt_p = max(0.35, min(0.65, _norm_cdf((avg10 - line) / max(std10, 0.8))))
+                all_props.append({
+                    "id": f"{league}_{a['id']}_{stat_key}",
+                    "playerId": a["id"],
+                    "player": a["name"],
+                    "pos": a["pos"],
+                    "team": a["team"],
+                    "teamName": a["teamName"],
+                    "headshot": a["headshot"],
+                    "injuryStatus": a["injuryStatus"],
+                    "league": a["league"],
+                    "gameId": a["gameId"],
+                    "matchup": a["matchup"],
+                    "gameTime": a["gameTime"],
+                    "statKey": stat_key,
+                    "statLabel": stat_label,
+                    "line": line,
+                    "overOdds": _prob_to_american(min(0.92, mkt_p * 1.045)),
+                    "underOdds": _prob_to_american(min(0.92, (1.0 - mkt_p) * 1.045)),
+                    "projected": proj,
+                    "std": round(std10, 2),
+                    "games": [{"date": g["date"], "opp": g["opp"], "val": g[stat_key]} for g in logs],
+                })
+
+    payload = {
+        "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "source": "Free ESPN Public API (Zero Paid API Keys)",
+        "games": all_games,
+        "props": all_props,
+    }
+    db.set_cache(cache_key, payload)
+    return payload
+
+
+def fetch_optional_odds_api(sport_key: str = "basketball_nba") -> dict[str, Any]:
+    """Optional Phase 2 TheOddsAPI fetcher (cached 60 min, Ontario-friendly books)."""
+    api_key = db.get_saved_odds_api_key()
+    if not api_key:
+        return {"enabled": False, "message": "No ODDS_API_KEY configured. Running in zero-key mode."}
+    cache_key = f"oddsapi_{sport_key}"
+    cached = db.get_cache(cache_key, max_age_seconds=3600)
+    if cached:
+        return {"enabled": True, "cached": True, **cached}
+    url = (
+        f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
+        f"?apiKey={api_key}&regions=us&markets=h2h,spreads,totals"
+        f"&bookmakers=fanduel,draftkings,betmgm,pinnacle&oddsFormat=american"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        remaining = resp.headers.get("x-requests-remaining", "unknown")
+        events = json.loads(resp.read().decode("utf-8"))
+    result = {"sport": sport_key, "remaining_credits": remaining, "events_count": len(events), "events": events[:15]}
+    db.set_cache(cache_key, result)
+    return {"enabled": True, "cached": False, **result}
+
+
+def auto_settle_pending_tickets() -> dict[str, Any]:
+    """Phase 3: Check final ESPN box scores and settle pending tickets automatically."""
+    tickets = [t for t in db.list_tickets() if t["status"] == "pending"]
+    if not tickets:
+        return {"checked": 0, "settled": 0, "details": []}
+
+    league_sport = {"NBA": ("basketball", "nba"), "NFL": ("football", "nfl"), "NHL": ("hockey", "nhl")}
+    stat_label_to_keys = {
+        "Points": ["PTS"],
+        "Rebounds": ["REB"],
+        "Assists": ["AST"],
+        "Pts+Reb+Ast": ["PTS", "REB", "AST"],
+        "3-Pointers": ["3PT"],
+        "Shots on Goal": ["SOG"],
+        "Passing Yards": ["YDS"],
+        "Rushing Yards": ["YDS"],
+        "Receiving Yards": ["YDS"],
+        "Receptions": ["REC"],
+    }
+
+    summary_cache: dict[str, dict[str, Any]] = {}
+    settled_details = []
+
+    for ticket in tickets:
+        leg_outcomes = []
+        for leg in ticket.get("legs", []):
+            lg = (leg.get("league") or "").upper()
+            gid = str(leg.get("gameId") or "")
+            if lg not in league_sport or not gid.isdigit():
+                leg_outcomes.append("pending")
+                continue
+            sport, league = league_sport[lg]
+            cache_k = f"{league}_{gid}"
+            if cache_k not in summary_cache:
+                try:
+                    summary_cache[cache_k] = _fetch_json(
+                        f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/summary?event={gid}",
+                        timeout=8,
+                    )
+                except Exception:
+                    summary_cache[cache_k] = {}
+
+            summ = summary_cache[cache_k]
+            comp = summ.get("header", {}).get("competitions", [{}])[0]
+            completed = comp.get("status", {}).get("type", {}).get("completed", False)
+            if not completed:
+                leg_outcomes.append("pending")
+                continue
+
+            # Search player in boxscore
+            target_name = (leg.get("player") or "").strip().lower()
+            found_val = None
+            for team_box in summ.get("boxscore", {}).get("players", []):
+                for cat in team_box.get("statistics", []):
+                    labels = cat.get("labels", [])
+                    for ath_entry in cat.get("athletes", []):
+                        aname = (ath_entry.get("athlete", {}).get("displayName") or "").strip().lower()
+                        if aname == target_name:
+                            stats = ath_entry.get("stats", [])
+                            if len(stats) == len(labels):
+                                smap = dict(zip(labels, stats))
+                                keys = stat_label_to_keys.get(leg.get("statLabel"), [])
+                                if keys and all(k in smap for k in keys):
+                                    total = 0.0
+                                    for k in keys:
+                                        raw_v = str(smap[k]).split("-")[0]
+                                        try:
+                                            total += float(raw_v)
+                                        except Exception:
+                                            pass
+                                    found_val = total
+            if found_val is None:
+                leg_outcomes.append("pending")
+            else:
+                line = float(leg.get("line", 0))
+                side = leg.get("side", "Over")
+                hit = (found_val > line) if side == "Over" else (found_val < line)
+                leg_outcomes.append("won" if hit else "lost")
+
+        if "lost" in leg_outcomes:
+            res = db.settle_ticket(ticket["id"], "lost")
+            settled_details.append({"id": ticket["id"], "status": "lost", "profit": res["profit"] if res else 0})
+        elif leg_outcomes and all(o == "won" for o in leg_outcomes):
+            res = db.settle_ticket(ticket["id"], "won")
+            settled_details.append({"id": ticket["id"], "status": "won", "profit": res["profit"] if res else 0})
+
+    return {"checked": len(tickets), "settled": len(settled_details), "details": settled_details}
