@@ -511,6 +511,8 @@
         <div id="game-slate-sheet" class="flex flex-wrap gap-2"></div>
         <p class="text-xs text-slate-400 mt-2">NFL game lines: nflverse reference data, bookmaker and quote time unknown. Player thresholds and odds are model estimates, not sportsbook quotes.</p>
         <div id="reference-odds-sheet" class="mt-2 space-y-1 text-xs text-slate-300"></div>
+        <button type="button" id="btn-model-reference" class="mt-3 rounded-xl border border-line px-3 py-2 text-xs font-bold">Load independent model prices</button>
+        <div id="model-reference-sheet" class="mt-2 space-y-1 text-xs text-slate-300" aria-live="polite"></div>
       </div>
 
       <div class="flex items-center gap-2 pt-2">
@@ -2033,6 +2035,35 @@
         btn.classList.remove('opacity-60');
       }
     }
+
+    document.addEventListener('click', async (event) => {
+      const button = event.target.closest('#btn-model-reference');
+      if (!button) return;
+      const target = document.getElementById('model-reference-sheet');
+      button.disabled = true;
+      target.textContent = 'Loading independent model estimates (not sportsbook quotes)…';
+      const leagues = state.sport === 'ALL' ? ['nba','nfl','nhl'] : [state.sport.toLowerCase()];
+      const results = await Promise.allSettled(leagues.map(league => API_BRIDGE.request('/api/odds/model-reference?league=' + encodeURIComponent(league))));
+      target.replaceChildren();
+      for (let i=0;i<results.length;i++) {
+        const result=results[i];
+        const title=document.createElement('p');
+        title.textContent=leagues[i].toUpperCase()+': '+(result.status==='fulfilled' ? 'Published model subset' : 'Reference unavailable');
+        target.appendChild(title);
+        if (result.status!=='fulfilled') continue;
+        for (const item of (result.value.items || []).slice(0,20)) {
+          const p=document.createElement('p');
+          p.textContent=item.game+' | '+item.market+' | '+item.selection+' | Fair decimal '+item.fairDecimal;
+          target.appendChild(p);
+        }
+      }
+      const credit=document.createElement('a');
+      credit.href='https://betbetter.world/api/';
+      credit.textContent='Source: Bet Better (CC BY 4.0) — independent model, not bookmaker odds';
+      credit.target='_blank'; credit.rel='noopener noreferrer';
+      target.appendChild(credit);
+      button.disabled=false;
+    });
 
     // =========================================================================
     // 12. EVENT DELEGATION
