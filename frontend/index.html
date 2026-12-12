@@ -92,15 +92,38 @@
         if (!this.active) return false;
         try {
           const data = await this.request(`/api/props/daily?force_refresh=${force ? 'true' : 'false'}`);
-          if (data && Array.isArray(data.props) && data.props.length > 0) {
-            state.games = data.games || state.games;
-            state.props = data.props;
-            document.getElementById('feed-status-label').textContent = `Live Zero-Key Sync • ${data.props.length} props`;
-            renderAll();
-            return true;
+          if (!data || !Array.isArray(data.games) || !Array.isArray(data.props)) {
+            throw new Error('Unexpected ESPN feed response');
           }
-        } catch {}
-        return false;
+
+          // Replace the bundled snapshot even when the live feed is empty. Keeping
+          // yesterday's games after a successful but empty refresh is misleading.
+          state.games = data.games;
+          state.props = data.props;
+          const feedErrors = Array.isArray(data.feedErrors) ? data.feedErrors : [];
+          const status = document.getElementById('feed-status-label');
+          if (feedErrors.length) {
+            const failedLeagues = feedErrors.map((item) => item.league).filter(Boolean).join(', ');
+            status.textContent = `ESPN feed error • ${failedLeagues || 'check feed diagnostics'}`;
+          } else if (data.props.length) {
+            status.textContent = `Live Zero-Key Sync • ${data.props.length} props`;
+          } else if (data.games.length) {
+            status.textContent = `ESPN schedule updated • no props generated`;
+          } else {
+            status.textContent = `ESPN returned no games • checked ${new Date(data.generatedAt).toLocaleTimeString()}`;
+          }
+          renderAll();
+          return feedErrors.length === 0 && data.props.length > 0;
+        } catch (error) {
+          // If the API itself is unreachable, retain the bundled data but mark
+          // it clearly as stale so it cannot be mistaken for today's slate.
+          const status = document.getElementById('feed-status-label');
+          const snapshotDate = INITIAL_SNAPSHOT.generatedAt
+            ? new Date(INITIAL_SNAPSHOT.generatedAt).toLocaleDateString()
+            : 'unknown date';
+          status.textContent = `Live feed unavailable • showing ${snapshotDate} snapshot`;
+          return false;
+        }
       }
     };
 
@@ -304,7 +327,7 @@
             <span class="text-base sm:text-lg font-extrabold italic tracking-tight text-slate-100">Prop<span class="text-accent">Pulse</span></span>
             <span class="hidden sm:inline-flex items-center rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[10px] font-bold text-accent">Zero-Key</span>
           </div>
-          <p class="hidden sm:block truncate text-[11px] text-slate-400" id="feed-status-label">Free ESPN Feed • Dec 10, 2026</p>
+          <p class="hidden sm:block truncate text-[11px] text-slate-400" id="feed-status-label">Bundled snapshot • Dec 10, 2026 (may be stale)</p>
         </div>
       </div>
 
