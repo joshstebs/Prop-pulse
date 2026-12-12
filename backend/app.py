@@ -21,6 +21,9 @@ from pydantic import BaseModel
 
 import db
 import live_feeds
+from open_model_reference import parse_model_reference
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import sgp_simulator
 import slip_scanner
 from engines import promo_engine
@@ -190,6 +193,29 @@ def scan_slip_text(req: ScanTextRequest):
 async def scan_slip_image(file: UploadFile = File(...)):
     raw = await file.read()
     return slip_scanner.scan_slip_image_bytes(raw, content_type=file.content_type or "image/png")
+
+
+@app.get("/api/odds/model-reference", dependencies=[Depends(verify_access)])
+def get_model_reference(league: str = Query(default="nfl", pattern="^(nba|nfl|nhl)$")):
+    # Explicitly separate from sportsbook lines and from the primary slate.
+    now = datetime.now(ZoneInfo("America/Toronto"))
+    cache_key = f"external_model_{league}_{now.date()}"
+    cached = db.get_cache(cache_key, max_age_seconds=900)
+    if cached is not None:
+        payload = cached["payload"]
+    else:
+        try:
+            payload = live_feeds._fetch_json(f"https://betbetter.world/{league}/picks?format=json&free=1", timeout=8)
+            parse_model_reference(payload, league, now.date(), now)
+            db.set_cache(cache_key, {"payload":payload})
+        except Exception:
+            raise HTTPException(status_code=503, detail="Independent model feed unavailable")
+    try:
+        items = parse_model_reference(payload, league, now.date(), now)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Independent model feed stale")
+    return {"source":"Bet Better (CC BY 4.0)", "oddsKind":"external_model_estimate",
+            "completeSlate":False, "items":items}
 
 
 @app.get("/api/odds/live", dependencies=[Depends(verify_access)])
