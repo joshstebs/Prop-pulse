@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import math
 import statistics
 import urllib.request
@@ -17,6 +18,7 @@ from typing import Any
 
 import db
 from schedule_fallback import ET, fallback_schedule
+from nflverse_provider import build_nflverse, rows as nflverse_rows
 
 UA = "PropPulse/2.0 (+https://proppulse-dl6w.onrender.com)"
 
@@ -31,6 +33,23 @@ def _fetch_text(url: str, timeout: int = 10) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read().decode("utf-8-sig")
+
+
+def _bulk_rows(key, url, ttl, required):
+    cache_key = "bulk_nflverse_v1_" + key
+    cached = db.get_cache(cache_key, max_age_seconds=ttl)
+    if cached is not None and isinstance(cached.get("rows"), list):
+        return cached["rows"]
+    result = nflverse_rows(_fetch_text(url, timeout=15), required)
+    if not result:
+        raise ValueError("Empty bulk dataset")
+    # Only retain fields actually needed by the adapter to bound SQLite size.
+    extra = {"home_score", "away_score", "away_moneyline", "home_moneyline",
+             "spread_line", "away_spread_odds", "home_spread_odds", "total_line",
+             "over_odds", "under_odds"} if key == "schedules" else set()
+    result = [{k: row.get(k, "") for k in set(required) | extra} for row in result]
+    db.set_cache(cache_key, {"rows": result})
+    return result
 
 
 def _norm_cdf(x: float) -> float:
@@ -121,10 +140,10 @@ def _parse_gamelog(sport: str, league: str, athlete_id: str) -> list[dict[str, A
 
 def build_daily_props(include_out: bool = False, force_refresh: bool = False) -> dict[str, Any]:
     slate_date = datetime.now(ET).date()
-    cache_key = f"daily_props_v3_{slate_date.isoformat()}_out_{int(include_out)}"
+    cache_key = f"daily_props_v4_{slate_date.isoformat()}_out_{int(include_out)}"
     if not force_refresh:
-        cached = db.get_cache(cache_key, max_age_seconds=900)
-        if cached and cached.get("slateDate") == slate_date.isoformat() and not cached.get("feedErrors"):
+        cached = db.get_cache(cache_key, max_age_seconds=300)
+        if cached and cached.get("slateDate") == slate_date.isoformat():
             return cached
 
     leagues = [
@@ -138,6 +157,18 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
     schedule_sources: dict[str, str] = {}
 
     for sport, league, max_games, max_players in leagues:
+        if league == "nfl":
+            try:
+                games, props, warnings = build_nflverse(slate_date, datetime.now(ET), _fetch_text, _bulk_rows)
+                all_games.extend(games)
+                all_props.extend(props)
+                schedule_sources["NFL"] = "nflverse"
+                for warning in warnings:
+                    feed_errors.append({"league":"NFL","message":warning})
+                continue
+            except Exception as exc:
+                logging.getLogger(__name__).warning("nflverse failed: %s", exc)
+                feed_errors.append({"league":"NFL","message":"nflverse unavailable; trying ESPN"})
         try:
             sb = _fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard?dates={slate_date:%Y%m%d}", timeout=10)
             if not isinstance(sb.get("events"), list):
@@ -151,6 +182,8 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                 sport, league, message,
             )
             try:
+                if league in ("nba","nhl") and os.getenv("PROPPULSE_APPROVED_LEAGUE_FEEDS", "").lower() != "true":
+                    raise ValueError("Independent league feed permission not confirmed")
                 games = fallback_schedule(league, slate_date, _fetch_json, _fetch_text)
                 all_games.extend(games)
                 schedule_sources[league.upper()] = {"nba": "NBA", "nhl": "NHL", "nfl": "nflverse"}[league]
@@ -254,6 +287,8 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                     "line": line,
                     "overOdds": _prob_to_american(min(0.92, mkt_p * 1.045)),
                     "underOdds": _prob_to_american(min(0.92, (1.0 - mkt_p) * 1.045)),
+                    "oddsKind": "model_estimate",
+                    "statsSource": "ESPN",
                     "projected": proj,
                     "std": round(std10, 2),
                     "games": [{"date": g["date"], "opp": g["opp"], "val": g[stat_key]} for g in logs],
@@ -263,13 +298,13 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "slateDate": slate_date.isoformat(),
         "scheduleSources": schedule_sources,
-        "source": "ESPN props; independent schedule-only fallback when unavailable",
+        "source": "nflverse and ESPN; player prices are model estimates, not live sportsbook quotes",
         "feedErrors": feed_errors,
         "games": all_games,
         "props": all_props,
     }
-    if not feed_errors:
-        db.set_cache(cache_key, payload)
+    # Cache partial results briefly to avoid hammering an unavailable provider.
+    db.set_cache(cache_key, payload)
     return payload
 
 
