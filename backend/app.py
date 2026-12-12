@@ -21,6 +21,10 @@ from pydantic import BaseModel
 
 import db
 import live_feeds
+from open_model_reference import parse_model_reference
+from exchange_reference import parse_exchange_reference, URL as EXCHANGE_URL, ATTRIBUTION as EXCHANGE_CREDIT
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import sgp_simulator
 import slip_scanner
 from engines import promo_engine
@@ -190,6 +194,50 @@ def scan_slip_text(req: ScanTextRequest):
 async def scan_slip_image(file: UploadFile = File(...)):
     raw = await file.read()
     return slip_scanner.scan_slip_image_bytes(raw, content_type=file.content_type or "image/png")
+
+
+@app.get("/api/odds/model-reference", dependencies=[Depends(verify_access)])
+def get_model_reference(league: str = Query(default="nfl", pattern="^(nba|nfl|nhl)$"),
+                        market: str = Query(default="picks", pattern="^(picks|best-bets|prop-bets)$")):
+    # Explicitly separate from sportsbook lines and from the primary slate.
+    now = datetime.now(ZoneInfo("America/Toronto"))
+    cache_key = f"external_model_{league}_{market}_{now.date()}"
+    cached = db.get_cache(cache_key, max_age_seconds=900)
+    if cached is not None:
+        payload = cached["payload"]
+    else:
+        try:
+            payload = live_feeds._fetch_json(f"https://betbetter.world/{league}/{market}?format=json&free=1", timeout=8)
+            parse_model_reference(payload, league, now.date(), now)
+            db.set_cache(cache_key, {"payload":payload})
+        except Exception:
+            raise HTTPException(status_code=503, detail="Independent model feed unavailable")
+    try:
+        items = parse_model_reference(payload, league, now.date(), now)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Independent model feed stale")
+    return {"source":"Bet Better (CC BY 4.0)", "oddsKind":"external_model_estimate",
+            "completeSlate":False, "marketFeed":market, "items":items}
+
+
+@app.get("/api/odds/exchange-reference", dependencies=[Depends(verify_access)])
+def get_exchange_reference(league: str = Query(default="nfl", pattern="^(nba|nfl|nhl)$")):
+    now = datetime.now(ZoneInfo("America/Toronto"))
+    try:
+        cache_key = "sportsbookish_csv_v1"
+        cached = db.get_cache(cache_key, max_age_seconds=3600)
+        if cached is None:
+            raw = live_feeds._fetch_text(EXCHANGE_URL, timeout=8)
+            if len(raw) > 2000000:
+                raise ValueError("Reference dataset too large")
+            items = parse_exchange_reference(raw, league, now.date(), now)
+            db.set_cache(cache_key, {"csv":raw})
+        else:
+            items = parse_exchange_reference(cached["csv"], league, now.date(), now)
+    except Exception:
+        raise HTTPException(status_code=503, detail="Exchange reference unavailable")
+    return {"source":EXCHANGE_CREDIT,"oddsKind":"exchange_implied_reference",
+            "completeSlate":False,"items":items}
 
 
 @app.get("/api/odds/live", dependencies=[Depends(verify_access)])
