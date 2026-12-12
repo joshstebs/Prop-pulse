@@ -74,10 +74,14 @@ def build_nflverse(slate_date, now, fetch_text, cached_rows):
         if not start or start <= now or number(g.get("home_score")) is not None:
             continue
         season, week = int(g["season"]), int(g["week"])
-        stats = cached_rows("stats_"+str(season), BASE+f"stats_player/stats_player_week_{season}.csv", 3600,
-                            ("player_id","player_display_name","position","game_id","team",*STATS.values()))
-        roster = cached_rows("roster_"+str(season), BASE+f"weekly_rosters/roster_weekly_{season}.csv", 1800,
-                             ("gsis_id","team","week","status"))
+        try:
+            stats = cached_rows("stats_"+str(season), BASE+f"stats_player/stats_player_week_{season}.csv", 3600,
+                                ("player_id","player_display_name","position","game_id","team",*STATS.values()))
+            roster = cached_rows("roster_"+str(season), BASE+f"weekly_rosters/roster_weekly_{season}.csv", 1800,
+                                 ("gsis_id","team","week","status"))
+        except Exception as exc:
+            warnings.append('Player history or roster unavailable for '+gid)
+            continue
         active = {}
         for r in roster:
             if r["week"] == str(week) and r["team"] in (away, home) and r["status"].upper() in ("ACT","ACTIVE"):
