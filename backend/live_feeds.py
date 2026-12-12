@@ -17,7 +17,7 @@ from typing import Any
 
 import db
 
-UA = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+UA = "PropPulse/2.0 (+https://proppulse-dl6w.onrender.com)"
 
 
 def _fetch_json(url: str, timeout: int = 10) -> Any:
