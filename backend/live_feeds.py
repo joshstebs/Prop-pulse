@@ -8,6 +8,7 @@ PropPulse Live Feeds & Auto-Settlement Engine (Phases 1, 2 & 3)
 from __future__ import annotations
 
 import json
+import logging
 import math
 import statistics
 import urllib.request
@@ -125,12 +126,19 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
     ]
     all_games: list[dict[str, Any]] = []
     all_props: list[dict[str, Any]] = []
+    feed_errors: list[dict[str, str]] = []
 
     for sport, league, max_games, max_players in leagues:
         injuries = fetch_injuries_map(sport, league)
         try:
             sb = _fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", timeout=10)
-        except Exception:
+        except Exception as exc:
+            message = f"{type(exc).__name__}: {exc}"[:300]
+            feed_errors.append({"league": league.upper(), "message": message})
+            logging.getLogger(__name__).warning(
+                "ESPN scoreboard fetch failed for %s/%s: %s",
+                sport, league, message,
+            )
             continue
 
         athletes: list[dict[str, Any]] = []
@@ -227,6 +235,7 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
     payload = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "source": "Free ESPN Public API (Zero Paid API Keys)",
+        "feedErrors": feed_errors,
         "games": all_games,
         "props": all_props,
     }
