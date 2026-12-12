@@ -108,13 +108,13 @@
           const status = document.getElementById('feed-status-label');
           if (feedErrors.length) {
             const failedLeagues = feedErrors.map((item) => item.league).filter(Boolean).join(', ');
-            status.textContent = `${data.games.length} games • ${data.props.length} props • ESPN unavailable: ${failedLeagues || 'check diagnostics'}`;
+            status.textContent = `${data.games.length} games • ${data.props.length} estimates • incomplete feeds: ${failedLeagues || 'check diagnostics'}`;
           } else if (data.props.length) {
-            status.textContent = `Live Zero-Key Sync • ${data.props.length} props`;
+            status.textContent = `Zero-key sync • ${data.props.length} model estimates`;
           } else if (data.games.length) {
-            status.textContent = `ESPN schedule updated • no props generated`;
+            status.textContent = `Schedule updated • no player estimates`;
           } else {
-            status.textContent = `ESPN returned no games • checked ${new Date(data.generatedAt).toLocaleTimeString()}`;
+            status.textContent = `No games reported • checked ${new Date(data.generatedAt).toLocaleTimeString()}`;
           }
           renderAll();
           return feedErrors.length === 0 && data.props.length > 0;
@@ -136,7 +136,7 @@
       try {
         if (API_BRIDGE.active) {
           const ok = await API_BRIDGE.syncDailyProps(true);
-          if (ok) showToast(`Synced ${state.props.length} live ESPN props & injuries`);
+          if (ok) showToast(`Synced ${state.props.length} model estimates`);
           else showToast('Props unavailable or incomplete; check slate status', 'warn');
         } else {
           await _origRefresh();
@@ -328,7 +328,7 @@
             <span class="text-base sm:text-lg font-extrabold italic tracking-tight text-slate-100">Prop<span class="text-accent">Pulse</span></span>
             <span class="hidden sm:inline-flex items-center rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[10px] font-bold text-accent">Zero-Key</span>
           </div>
-          <p class="text-[11px] text-slate-400" id="feed-status-label">Loading current slate</p>
+          <p class="text-[11px] text-slate-400" id="feed-status-label">Loading current slate</p><p class="text-[10px] text-amber-300">Player odds are model estimates, not sportsbook prices</p>
         </div>
       </div>
 
@@ -509,6 +509,8 @@
       <div class="space-y-2">
         <span class="block text-xs font-bold text-slate-300">Game Slate</span>
         <div id="game-slate-sheet" class="flex flex-wrap gap-2"></div>
+        <p class="text-xs text-slate-400 mt-2">NFL game lines: nflverse reference data, bookmaker and quote time unknown. Player thresholds and odds are model estimates, not sportsbook quotes.</p>
+        <div id="reference-odds-sheet" class="mt-2 space-y-1 text-xs text-slate-300"></div>
       </div>
 
       <div class="flex items-center gap-2 pt-2">
@@ -1159,6 +1161,25 @@
         ...gamesWithProps.map((g) => `<button type="button" data-game="${g.id}" class="rounded-xl border px-3 py-1.5 text-xs font-bold ${state.gameFilter === g.id ? 'border-accent/70 bg-accent/15 text-accent' : 'border-line bg-surface text-slate-400'}">${g.league} • ${g.matchup}</button>`)
       ].join('');
 
+      const refs = document.getElementById('reference-odds-sheet');
+      if (refs) {
+        refs.replaceChildren();
+        for (const g of relevantGames) {
+          const o = g.referenceOdds;
+          if (!o || !Object.keys(o).length) continue;
+          const row = document.createElement('p');
+          const fmt = n => Number.isFinite(n) ? (n > 0 ? '+' : '') + n : '—';
+          row.textContent = g.matchup + ' | ML away ' + fmt(o.away_moneyline) +
+            ' / home ' + fmt(o.home_moneyline) + ' | Spread ' + fmt(o.spread_line) +
+            ' | Total ' + (o.total_line ?? '—');
+          refs.appendChild(row);
+        }
+        const credit = document.createElement('a');
+        credit.href = 'https://github.com/nflverse/nflverse-data';
+        credit.textContent = 'NFL data: nflverse (CC BY 4.0)';
+        credit.target = '_blank'; credit.rel = 'noopener noreferrer';
+        refs.appendChild(credit);
+      }
       document.querySelectorAll('.lookback-btn').forEach((btn) => {
         const isAct = Number(btn.dataset.lookback) === state.lookback;
         btn.className = `lookback-btn h-full rounded-xl px-3 text-xs font-extrabold transition-colors ${isAct ? 'bg-accent text-[#031316]' : 'text-slate-400 hover:text-slate-100'}`;
