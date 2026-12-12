@@ -3,6 +3,7 @@ from datetime import date, datetime
 from zoneinfo import ZoneInfo
 from nflverse_provider import build_nflverse, reference_odds, rows
 from open_model_reference import parse_model_reference
+from exchange_reference import parse_exchange_reference
 
 DAY=date(2026,12,12)
 NOW=datetime(2026,12,12,12,tzinfo=ZoneInfo("America/Toronto"))
@@ -68,6 +69,25 @@ class KeylessTests(unittest.TestCase):
         p["updatedUtc"]="2026-12-10T16:00:00Z"
         with self.assertRaises(ValueError):
             parse_model_reference(p,"nba",DAY,NOW)
+
+class ExchangeReferenceTests(unittest.TestCase):
+    def test_only_fresh_future_today_unique_valid_rows(self):
+        header="source,league,event_title,event_slug,start_time,side,kalshi_implied,generated_at\n"
+        valid="sports,nba,A at B,a-b,2026-12-13T01:00:00Z,A,0.55,2026-12-12T16:30:00Z\n"
+        old=valid.replace("16:30","12:30")
+        other=valid.replace(",nba,",",nhl,")
+        started=valid.replace("2026-12-13T01:00","2026-12-12T16:00")
+        bad=valid.replace("0.55","nan")
+        nextday=valid.replace("2026-12-13T01:00","2026-12-14T01:00")
+        rows=parse_exchange_reference(header+valid+valid+old+other+started+bad+nextday,"nba",DAY,NOW)
+        self.assertEqual(len(rows),1)
+        self.assertEqual(rows[0]["oddsKind"],"exchange_implied_reference")
+        self.assertEqual(rows[0]["impliedProbability"],.55)
+        self.assertEqual(rows[0]["indicativeDecimal"],1.818)
+
+    def test_unknown_schema(self):
+        with self.assertRaises(ValueError):
+            parse_exchange_reference("foo,bar\n1,2","nba",DAY,NOW)
 
 if __name__=="__main__":
     unittest.main()
