@@ -197,16 +197,17 @@ async def scan_slip_image(file: UploadFile = File(...)):
 
 
 @app.get("/api/odds/model-reference", dependencies=[Depends(verify_access)])
-def get_model_reference(league: str = Query(default="nfl", pattern="^(nba|nfl|nhl)$")):
+def get_model_reference(league: str = Query(default="nfl", pattern="^(nba|nfl|nhl)$"),
+                        market: str = Query(default="picks", pattern="^(picks|best-bets|prop-bets)$")):
     # Explicitly separate from sportsbook lines and from the primary slate.
     now = datetime.now(ZoneInfo("America/Toronto"))
-    cache_key = f"external_model_{league}_{now.date()}"
+    cache_key = f"external_model_{league}_{market}_{now.date()}"
     cached = db.get_cache(cache_key, max_age_seconds=900)
     if cached is not None:
         payload = cached["payload"]
     else:
         try:
-            payload = live_feeds._fetch_json(f"https://betbetter.world/{league}/picks?format=json&free=1", timeout=8)
+            payload = live_feeds._fetch_json(f"https://betbetter.world/{league}/{market}?format=json&free=1", timeout=8)
             parse_model_reference(payload, league, now.date(), now)
             db.set_cache(cache_key, {"payload":payload})
         except Exception:
@@ -216,7 +217,7 @@ def get_model_reference(league: str = Query(default="nfl", pattern="^(nba|nfl|nh
     except Exception:
         raise HTTPException(status_code=503, detail="Independent model feed stale")
     return {"source":"Bet Better (CC BY 4.0)", "oddsKind":"external_model_estimate",
-            "completeSlate":False, "items":items}
+            "completeSlate":False, "marketFeed":market, "items":items}
 
 
 @app.get("/api/odds/exchange-reference", dependencies=[Depends(verify_access)])
