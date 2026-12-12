@@ -1,0 +1,26 @@
+name: Keyless provider regression
+on:
+  pull_request:
+    paths:
+      - 'backend/**'
+      - 'frontend/**'
+      - '.github/workflows/keyless-providers.yml'
+  push:
+    branches:
+      - fix/dated-slate-provider-recovery
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile backend and run deterministic provider tests
+        run: |
+          python -m compileall -q backend
+          cd backend
+          python -m unittest test_schedule_fallback test_keyless_providers -v
