@@ -49,6 +49,7 @@
       async request(path, opts = {}) {
         const res = await fetch(path, {
           ...opts,
+          cache: 'no-store',
           headers: { ...this.headers(!(opts.body instanceof FormData)), ...(opts.headers || {}) },
         });
         if (res.status === 401) {
@@ -92,7 +93,10 @@
         if (!this.active) return false;
         try {
           const data = await this.request(`/api/props/daily?force_refresh=${force ? 'true' : 'false'}`);
-          if (!data || !Array.isArray(data.games) || !Array.isArray(data.props)) {
+          const today = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Toronto',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+          const dateParts = Object.fromEntries(today.map(p => [p.type, p.value]));
+          const slateDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+          if (!data || data.slateDate !== slateDate || !Array.isArray(data.games) || !Array.isArray(data.props)) {
             throw new Error('Unexpected ESPN feed response');
           }
 
@@ -104,7 +108,7 @@
           const status = document.getElementById('feed-status-label');
           if (feedErrors.length) {
             const failedLeagues = feedErrors.map((item) => item.league).filter(Boolean).join(', ');
-            status.textContent = `ESPN feed error • ${failedLeagues || 'check feed diagnostics'}`;
+            status.textContent = `${data.games.length} games • ${data.props.length} props • ESPN unavailable: ${failedLeagues || 'check diagnostics'}`;
           } else if (data.props.length) {
             status.textContent = `Live Zero-Key Sync • ${data.props.length} props`;
           } else if (data.games.length) {
@@ -115,13 +119,10 @@
           renderAll();
           return feedErrors.length === 0 && data.props.length > 0;
         } catch (error) {
-          // If the API itself is unreachable, retain the bundled data but mark
-          // it clearly as stale so it cannot be mistaken for today's slate.
-          const status = document.getElementById('feed-status-label');
-          const snapshotDate = INITIAL_SNAPSHOT.generatedAt
-            ? new Date(INITIAL_SNAPSHOT.generatedAt).toLocaleDateString()
-            : 'unknown date';
-          status.textContent = `Live feed unavailable • showing ${snapshotDate} snapshot`;
+          state.games = [];
+          state.props = [];
+          document.getElementById('feed-status-label').textContent = 'Current slate unavailable • no stale props shown';
+          renderAll();
           return false;
         }
       }
@@ -136,7 +137,7 @@
         if (API_BRIDGE.active) {
           const ok = await API_BRIDGE.syncDailyProps(true);
           if (ok) showToast(`Synced ${state.props.length} live ESPN props & injuries`);
-          else showToast('Could not refresh live ESPN feed', 'warn');
+          else showToast('Props unavailable or incomplete; check slate status', 'warn');
         } else {
           await _origRefresh();
         }
@@ -327,7 +328,7 @@
             <span class="text-base sm:text-lg font-extrabold italic tracking-tight text-slate-100">Prop<span class="text-accent">Pulse</span></span>
             <span class="hidden sm:inline-flex items-center rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[10px] font-bold text-accent">Zero-Key</span>
           </div>
-          <p class="hidden sm:block truncate text-[11px] text-slate-400" id="feed-status-label">Bundled snapshot • Dec 10, 2026 (may be stale)</p>
+          <p class="text-[11px] text-slate-400" id="feed-status-label">Loading current slate</p>
         </div>
       </div>
 
@@ -869,8 +870,8 @@
       selectedPropId: null,
       selectedAltLine: null,
       selectedSide: 'Over',
-      games: INITIAL_SNAPSHOT.games,
-      props: INITIAL_SNAPSHOT.props,
+      games: [],
+      props: [],
       slip: Array.isArray(saved.slip) ? saved.slip : [],
       loggedBets: Array.isArray(saved.loggedBets) ? saved.loggedBets : [],
       bankroll: Number(saved.bankroll) > 0 ? Number(saved.bankroll) : 500,
@@ -1150,7 +1151,7 @@
       document.getElementById('stat-pills-sheet').innerHTML = statMarkup;
 
       const relevantGames = state.sport === 'ALL' ? state.games : state.games.filter((g) => g.league === state.sport);
-      const gamesWithProps = relevantGames.filter((g) => state.props.some((p) => p.gameId === g.id));
+      const gamesWithProps = relevantGames;
       if (state.gameFilter !== 'ALL' && !gamesWithProps.some((g) => g.id === state.gameFilter)) state.gameFilter = 'ALL';
 
       document.getElementById('game-slate-sheet').innerHTML = [
@@ -2001,14 +2002,11 @@
       btn.disabled = true;
       btn.classList.add('opacity-60');
       try {
-        const res = await fetch('https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard');
-        if (!res.ok) throw new Error('Feed error');
-        const data = await res.json();
-        const count = (data.events || []).length;
-        document.getElementById('feed-status-label').textContent = `Free ESPN Live • ${count} NBA games active`;
-        showToast(`Synced free ESPN scoreboard (${count} NBA games live)`);
-      } catch {
-        showToast('Using verified Dec 10, 2026 ESPN snapshot', 'warn');
+        state.games = [];
+        state.props = [];
+        document.getElementById('feed-status-label').textContent = 'Backend unavailable • no current slate';
+        renderAll();
+        showToast('Live backend unavailable', 'warn');
       } finally {
         btn.disabled = false;
         btn.classList.remove('opacity-60');
