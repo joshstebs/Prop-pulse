@@ -1,14 +1,17 @@
 """Schedule-only fallback adapters. Never supply player props or settlement IDs."""
 import csv
 import io
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 ET = ZoneInfo("America/Toronto")
 
 def _game(league, provider, game_id, away, home, time):
-    if not game_id or not away or not home:
-        raise ValueError("Missing game identity")
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(v or "")) for v in (game_id, away, home)):
+        raise ValueError("Invalid game identity")
+    if not re.fullmatch(r"[0-9: APMET]+|TBD", time):
+        raise ValueError("Invalid game time")
     return {"id": f"{provider}:{game_id}", "league": league,
             "matchup": f"{away} @ {home}", "time": time, "scheduleSource": provider}
 
