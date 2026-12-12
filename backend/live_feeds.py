@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import db
+from schedule_fallback import ET, fallback_schedule
 
 UA = "PropPulse/2.0 (+https://proppulse-dl6w.onrender.com)"
 
@@ -24,6 +25,12 @@ def _fetch_json(url: str, timeout: int = 10) -> Any:
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _fetch_text(url: str, timeout: int = 10) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8-sig")
 
 
 def _norm_cdf(x: float) -> float:
@@ -113,10 +120,11 @@ def _parse_gamelog(sport: str, league: str, athlete_id: str) -> list[dict[str, A
 
 
 def build_daily_props(include_out: bool = False, force_refresh: bool = False) -> dict[str, Any]:
-    cache_key = f"daily_props_out_{int(include_out)}"
+    slate_date = datetime.now(ET).date()
+    cache_key = f"daily_props_v3_{slate_date.isoformat()}_out_{int(include_out)}"
     if not force_refresh:
         cached = db.get_cache(cache_key, max_age_seconds=900)
-        if cached:
+        if cached and cached.get("slateDate") == slate_date.isoformat() and not cached.get("feedErrors"):
             return cached
 
     leagues = [
@@ -127,11 +135,14 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
     all_games: list[dict[str, Any]] = []
     all_props: list[dict[str, Any]] = []
     feed_errors: list[dict[str, str]] = []
+    schedule_sources: dict[str, str] = {}
 
     for sport, league, max_games, max_players in leagues:
-        injuries = fetch_injuries_map(sport, league)
         try:
-            sb = _fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard", timeout=10)
+            sb = _fetch_json(f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/scoreboard?dates={slate_date:%Y%m%d}", timeout=10)
+            if not isinstance(sb.get("events"), list):
+                raise ValueError("Invalid ESPN scoreboard")
+            schedule_sources[league.upper()] = "ESPN"
         except Exception as exc:
             message = f"{type(exc).__name__}: {exc}"[:300]
             feed_errors.append({"league": league.upper(), "message": message})
@@ -139,12 +150,26 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                 "ESPN scoreboard fetch failed for %s/%s: %s",
                 sport, league, message,
             )
+            try:
+                games = fallback_schedule(league, slate_date, _fetch_json, _fetch_text)
+                all_games.extend(games)
+                schedule_sources[league.upper()] = {"nba": "NBA", "nhl": "NHL", "nfl": "nflverse"}[league]
+            except Exception as fallback_exc:
+                logging.getLogger(__name__).warning("Schedule fallback failed for %s: %s", league, fallback_exc)
+                feed_errors.append({"league": league.upper(), "message": "Schedule fallback failed"})
             continue
 
+        injuries = fetch_injuries_map(sport, league)
         athletes: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for ev in sb.get("events", [])[:max_games]:
-            comp = ev["competitions"][0]
+        for index, ev in enumerate(sb["events"]):
+            try:
+                start = datetime.fromisoformat(ev["date"].replace("Z", "+00:00"))
+                if start.tzinfo is None or start.astimezone(ET).date() != slate_date:
+                    continue
+                comp = ev["competitions"][0]
+            except (KeyError, ValueError, TypeError, IndexError):
+                continue
             short_name = ev.get("shortName", "")
             status_detail = comp.get("status", {}).get("type", {}).get("shortDetail", "")
             all_games.append({
@@ -153,6 +178,8 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                 "matchup": short_name,
                 "time": status_detail,
             })
+            if index >= max_games:
+                continue
             for c in comp.get("competitors", []):
                 t = c.get("team", {})
                 for ldr in c.get("leaders", []):
@@ -234,12 +261,15 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
 
     payload = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
-        "source": "Free ESPN Public API (Zero Paid API Keys)",
+        "slateDate": slate_date.isoformat(),
+        "scheduleSources": schedule_sources,
+        "source": "ESPN props; independent schedule-only fallback when unavailable",
         "feedErrors": feed_errors,
         "games": all_games,
         "props": all_props,
     }
-    db.set_cache(cache_key, payload)
+    if not feed_errors:
+        db.set_cache(cache_key, payload)
     return payload
 
 
