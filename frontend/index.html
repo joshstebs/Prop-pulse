@@ -511,6 +511,7 @@
         <div id="game-slate-sheet" class="flex flex-wrap gap-2"></div>
         <p class="text-xs text-slate-400 mt-2">NFL game lines: nflverse reference data, bookmaker and quote time unknown. Player thresholds and odds are model estimates, not sportsbook quotes.</p>
         <div id="reference-odds-sheet" class="mt-2 space-y-1 text-xs text-slate-300"></div>
+        <label class="block mt-2 text-xs text-slate-400" for="model-reference-market">Independent reference market</label><select id="model-reference-market" class="rounded-lg border border-line bg-surface px-2 py-1 text-xs"><option value="picks">All published estimates</option><option value="prop-bets">Player prop estimates</option><option value="best-bets">Game estimates</option></select>
         <button type="button" id="btn-model-reference" class="mt-3 rounded-xl border border-line px-3 py-2 text-xs font-bold">Load independent model prices</button>
         <div id="model-reference-sheet" class="mt-2 space-y-1 text-xs text-slate-300" aria-live="polite"></div>
         <button type="button" id="btn-exchange-reference" class="mt-3 rounded-xl border border-line px-3 py-2 text-xs font-bold">Load exchange reference probabilities</button>
@@ -2078,7 +2079,7 @@
       button.disabled = true;
       target.textContent = 'Loading independent model estimates (not sportsbook quotes)…';
       const leagues = state.sport === 'ALL' ? ['nba','nfl','nhl'] : [state.sport.toLowerCase()];
-      const results = await Promise.allSettled(leagues.map(league => API_BRIDGE.request('/api/odds/model-reference?league=' + encodeURIComponent(league))));
+      const results = await Promise.allSettled(leagues.map(league => API_BRIDGE.request('/api/odds/model-reference?league=' + encodeURIComponent(league) + '&market=' + encodeURIComponent(document.getElementById('model-reference-market').value))));
       target.replaceChildren();
       for (let i=0;i<results.length;i++) {
         const result=results[i];
