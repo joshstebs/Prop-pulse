@@ -34,219 +34,6 @@
       }
     };
 
-    // =========================================================================
-    // 13. STANDALONE SERVER API BRIDGE (Phases 1-4 Full-Stack Wiring)
-    // =========================================================================
-    const API_BRIDGE = {
-      active: false,
-      token: (() => { try { return sessionStorage.getItem('proppulse_token') || ''; } catch { return ''; } })(),
-      headers(isJson = true) {
-        const h = {};
-        if (isJson) h['Content-Type'] = 'application/json';
-        if (this.token) h['X-Proppulse-Token'] = this.token;
-        return h;
-      },
-      async request(path, opts = {}) {
-        const res = await fetch(path, {
-          ...opts,
-          cache: 'no-store',
-          headers: { ...this.headers(!(opts.body instanceof FormData)), ...(opts.headers || {}) },
-        });
-        if (res.status === 401) {
-          document.getElementById('passcode-overlay').classList.remove('hidden');
-          throw new Error('Passcode required');
-        }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return res.json();
-      },
-      async init() {
-        if (!window.location.protocol.startsWith('http')) return;
-        try {
-          const health = await fetch('/api/health').then((r) => r.ok ? r.json() : null);
-          if (!health || health.status !== 'ok') return;
-          this.active = true;
-          if (health.passcode_enabled && !this.token) {
-            document.getElementById('passcode-overlay').classList.remove('hidden');
-            if (window.lucide) lucide.createIcons();
-            return;
-          }
-          await this.hydrateAll();
-        } catch {
-          this.active = false;
-        }
-      },
-      async hydrateAll() {
-        try {
-          const [settings, ticketsData] = await Promise.all([
-            this.request('/api/settings'),
-            this.request('/api/tickets'),
-          ]);
-          if (settings && Number(settings.bankroll) > 0) state.bankroll = Number(settings.bankroll);
-          if (ticketsData && Array.isArray(ticketsData.tickets)) state.loggedBets = ticketsData.tickets;
-          persistState();
-          renderAll();
-        } catch {}
-        // Refresh daily zero-key props in background
-        this.syncDailyProps(false);
-      },
-      async syncDailyProps(force = false) {
-        if (!this.active) return false;
-        try {
-          const data = await this.request(`/api/props/daily?force_refresh=${force ? 'true' : 'false'}`);
-          const today = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Toronto',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
-          const dateParts = Object.fromEntries(today.map(p => [p.type, p.value]));
-          const slateDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
-          if (!data || data.slateDate !== slateDate || !Array.isArray(data.games) || !Array.isArray(data.props)) {
-            throw new Error('Unexpected ESPN feed response');
-          }
-
-          // Replace the bundled snapshot even when the live feed is empty. Keeping
-          // yesterday's games after a successful but empty refresh is misleading.
-          state.games = data.games;
-          state.props = data.props;
-          const feedErrors = Array.isArray(data.feedErrors) ? data.feedErrors : [];
-          const status = document.getElementById('feed-status-label');
-          if (feedErrors.length) {
-            const failedLeagues = feedErrors.map((item) => item.league).filter(Boolean).join(', ');
-            status.textContent = `${data.games.length} games • ${data.props.length} estimates • incomplete feeds: ${failedLeagues || 'check diagnostics'}`;
-          } else if (data.props.length) {
-            status.textContent = `Zero-key sync • ${data.props.length} model estimates`;
-          } else if (data.games.length) {
-            status.textContent = `Schedule updated • no player estimates`;
-          } else {
-            status.textContent = `No games reported • checked ${new Date(data.generatedAt).toLocaleTimeString()}`;
-          }
-          renderAll();
-          return feedErrors.length === 0 && data.props.length > 0;
-        } catch (error) {
-          state.games = [];
-          state.props = [];
-          document.getElementById('feed-status-label').textContent = 'Current slate unavailable • no stale props shown';
-          renderAll();
-          return false;
-        }
-      }
-    };
-
-    // Upgrade handlers when connected to FastAPI server
-    const _origRefresh = refreshFreeFeeds;
-    refreshFreeFeeds = async function () {
-      const btn = document.getElementById('btn-refresh-feeds');
-      btn.disabled = true; btn.classList.add('opacity-60');
-      try {
-        if (API_BRIDGE.active) {
-          const ok = await API_BRIDGE.syncDailyProps(true);
-          if (ok) showToast(`Synced ${state.props.length} model estimates`);
-          else showToast('Props unavailable or incomplete; check slate status', 'warn');
-        } else {
-          await _origRefresh();
-        }
-      } finally {
-        btn.disabled = false; btn.classList.remove('opacity-60');
-      }
-    };
-
-    const _origLogBet = logCurrentBet;
-    logCurrentBet = function () {
-      const prevLen = state.loggedBets.length;
-      _origLogBet();
-      if (API_BRIDGE.active && state.loggedBets.length > prevLen) {
-        API_BRIDGE.request('/api/tickets', { method: 'POST', body: JSON.stringify(state.loggedBets[0]) }).catch(() => {});
-      }
-    };
-
-    const _origSettle = settleBet;
-    settleBet = function (betId, outcome) {
-      _origSettle(betId, outcome);
-      if (API_BRIDGE.active) {
-        API_BRIDGE.request(`/api/tickets/${encodeURIComponent(betId)}/settle`, { method: 'PATCH', body: JSON.stringify({ outcome }) }).catch(() => {});
-      }
-    };
-
-    const _origDelete = deleteBet;
-    deleteBet = function (betId) {
-      _origDelete(betId);
-      if (API_BRIDGE.active) {
-        API_BRIDGE.request(`/api/tickets/${encodeURIComponent(betId)}`, { method: 'DELETE' }).catch(() => {});
-      }
-    };
-
-    // Bankroll sync to SQLite
-    document.getElementById('form-bankroll').addEventListener('submit', () => {
-      if (API_BRIDGE.active) {
-        API_BRIDGE.request('/api/settings', { method: 'PUT', body: JSON.stringify({ bankroll: state.bankroll }) }).catch(() => {});
-      }
-    });
-
-    // Screenshot upload to /api/scan-slip/image
-    document.getElementById('scan-image-input').addEventListener('change', async (e) => {
-      const file = e.target.files && e.target.files[0];
-      if (!file) return;
-      const statusEl = document.getElementById('scan-image-status');
-      if (!API_BRIDGE.active) {
-        statusEl.textContent = 'Run via START.sh / hosted server to scan screenshots.';
-        return;
-      }
-      statusEl.textContent = 'Scanning screenshot...';
-      try {
-        const fd = new FormData();
-        fd.append('file', file);
-        const res = await API_BRIDGE.request('/api/scan-slip/image', { method: 'POST', body: fd });
-        if (res.legs && res.legs.length) {
-          res.legs.forEach((l) => state.slip.push(l));
-          state.lastSimResult = null;
-          persistState();
-          document.getElementById('modal-scan').classList.add('hidden');
-          showToast(`Scanned ${res.legs.length} legs via ${res.method}`);
-          renderAll();
-        } else {
-          statusEl.textContent = res.error || 'No prop lines detected in image. Try pasting text below.';
-        }
-      } catch (err) {
-        statusEl.textContent = 'Scan failed: ' + err.message;
-      }
-    });
-
-    // Passcode form unlock
-    document.getElementById('form-passcode').addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const code = document.getElementById('input-passcode').value;
-      const errEl = document.getElementById('passcode-error');
-      errEl.classList.add('hidden');
-      try {
-        const res = await fetch('/api/auth/unlock', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passcode: code }),
-        });
-        if (!res.ok) throw new Error('Invalid');
-        const data = await res.json();
-        API_BRIDGE.token = data.token || '';
-        try { sessionStorage.setItem('proppulse_token', API_BRIDGE.token); } catch {}
-        document.getElementById('passcode-overlay').classList.add('hidden');
-        await API_BRIDGE.hydrateAll();
-      } catch {
-        errEl.classList.remove('hidden');
-      }
-    });
-
-    // Auto-settle live API hook
-    document.addEventListener('click', async (e) => {
-      if (e.target.closest('[data-auto-settle]') && API_BRIDGE.active) {
-        try {
-          const res = await API_BRIDGE.request('/api/tickets/auto-settle', { method: 'POST' });
-          const ticketsData = await API_BRIDGE.request('/api/tickets');
-          if (ticketsData && Array.isArray(ticketsData.tickets)) state.loggedBets = ticketsData.tickets;
-          renderStats();
-          showToast(`Auto-settled ${res.settled} of ${res.checked} pending tickets`);
-        } catch {}
-      }
-    }, true);
-
-    if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
-    }
-    API_BRIDGE.init();
   </script>
   <style>
     :root { color-scheme: dark; }
@@ -2353,6 +2140,222 @@
     });
 
     setNav('home');
+  </script>
+  <script>
+    // =========================================================================
+    // 13. STANDALONE SERVER API BRIDGE (Phases 1-4 Full-Stack Wiring)
+    // =========================================================================
+    const API_BRIDGE = {
+      active: false,
+      token: (() => { try { return sessionStorage.getItem('proppulse_token') || ''; } catch { return ''; } })(),
+      headers(isJson = true) {
+        const h = {};
+        if (isJson) h['Content-Type'] = 'application/json';
+        if (this.token) h['X-Proppulse-Token'] = this.token;
+        return h;
+      },
+      async request(path, opts = {}) {
+        const res = await fetch(path, {
+          ...opts,
+          cache: 'no-store',
+          headers: { ...this.headers(!(opts.body instanceof FormData)), ...(opts.headers || {}) },
+        });
+        if (res.status === 401) {
+          document.getElementById('passcode-overlay').classList.remove('hidden');
+          throw new Error('Passcode required');
+        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.json();
+      },
+      async init() {
+        if (!window.location.protocol.startsWith('http')) return;
+        try {
+          const health = await fetch('/api/health').then((r) => r.ok ? r.json() : null);
+          if (!health || health.status !== 'ok') return;
+          this.active = true;
+          if (health.passcode_enabled && !this.token) {
+            document.getElementById('passcode-overlay').classList.remove('hidden');
+            if (window.lucide) lucide.createIcons();
+            return;
+          }
+          await this.hydrateAll();
+        } catch {
+          this.active = false;
+        }
+      },
+      async hydrateAll() {
+        try {
+          const [settings, ticketsData] = await Promise.all([
+            this.request('/api/settings'),
+            this.request('/api/tickets'),
+          ]);
+          if (settings && Number(settings.bankroll) > 0) state.bankroll = Number(settings.bankroll);
+          if (ticketsData && Array.isArray(ticketsData.tickets)) state.loggedBets = ticketsData.tickets;
+          persistState();
+          renderAll();
+        } catch {}
+        // Refresh daily zero-key props in background
+        this.syncDailyProps(false);
+      },
+      async syncDailyProps(force = false) {
+        if (!this.active) return false;
+        try {
+          const data = await this.request(`/api/props/daily?force_refresh=${force ? 'true' : 'false'}`);
+          const today = new Intl.DateTimeFormat('en-CA', {timeZone:'America/Toronto',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+          const dateParts = Object.fromEntries(today.map(p => [p.type, p.value]));
+          const slateDate = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+          if (!data || data.slateDate !== slateDate || !Array.isArray(data.games) || !Array.isArray(data.props)) {
+            throw new Error('Unexpected ESPN feed response');
+          }
+
+          // Replace the bundled snapshot even when the live feed is empty. Keeping
+          // yesterday's games after a successful but empty refresh is misleading.
+          state.games = data.games;
+          state.props = data.props;
+          const feedErrors = Array.isArray(data.feedErrors) ? data.feedErrors : [];
+          const status = document.getElementById('feed-status-label');
+          if (feedErrors.length) {
+            const failedLeagues = feedErrors.map((item) => item.league).filter(Boolean).join(', ');
+            status.textContent = `${data.games.length} games • ${data.props.length} estimates • incomplete feeds: ${failedLeagues || 'check diagnostics'}`;
+          } else if (data.props.length) {
+            status.textContent = `Zero-key sync • ${data.props.length} model estimates`;
+          } else if (data.games.length) {
+            status.textContent = `Schedule updated • no player estimates`;
+          } else {
+            status.textContent = `No games reported • checked ${new Date(data.generatedAt).toLocaleTimeString()}`;
+          }
+          renderAll();
+          return feedErrors.length === 0 && data.props.length > 0;
+        } catch (error) {
+          state.games = [];
+          state.props = [];
+          document.getElementById('feed-status-label').textContent = 'Current slate unavailable • no stale props shown';
+          renderAll();
+          return false;
+        }
+      }
+    };
+
+    // Upgrade handlers when connected to FastAPI server
+    const _origRefresh = refreshFreeFeeds;
+    refreshFreeFeeds = async function () {
+      const btn = document.getElementById('btn-refresh-feeds');
+      btn.disabled = true; btn.classList.add('opacity-60');
+      try {
+        if (API_BRIDGE.active) {
+          const ok = await API_BRIDGE.syncDailyProps(true);
+          if (ok) showToast(`Synced ${state.props.length} model estimates`);
+          else showToast('Props unavailable or incomplete; check slate status', 'warn');
+        } else {
+          await API_BRIDGE.init();
+          if (!API_BRIDGE.active) await _origRefresh();
+        }
+      } finally {
+        btn.disabled = false; btn.classList.remove('opacity-60');
+      }
+    };
+
+    const _origLogBet = logCurrentBet;
+    logCurrentBet = function () {
+      const prevLen = state.loggedBets.length;
+      _origLogBet();
+      if (API_BRIDGE.active && state.loggedBets.length > prevLen) {
+        API_BRIDGE.request('/api/tickets', { method: 'POST', body: JSON.stringify(state.loggedBets[0]) }).catch(() => {});
+      }
+    };
+
+    const _origSettle = settleBet;
+    settleBet = function (betId, outcome) {
+      _origSettle(betId, outcome);
+      if (API_BRIDGE.active) {
+        API_BRIDGE.request(`/api/tickets/${encodeURIComponent(betId)}/settle`, { method: 'PATCH', body: JSON.stringify({ outcome }) }).catch(() => {});
+      }
+    };
+
+    const _origDelete = deleteBet;
+    deleteBet = function (betId) {
+      _origDelete(betId);
+      if (API_BRIDGE.active) {
+        API_BRIDGE.request(`/api/tickets/${encodeURIComponent(betId)}`, { method: 'DELETE' }).catch(() => {});
+      }
+    };
+
+    // Bankroll sync to SQLite
+    document.getElementById('form-bankroll').addEventListener('submit', () => {
+      if (API_BRIDGE.active) {
+        API_BRIDGE.request('/api/settings', { method: 'PUT', body: JSON.stringify({ bankroll: state.bankroll }) }).catch(() => {});
+      }
+    });
+
+    // Screenshot upload to /api/scan-slip/image
+    document.getElementById('scan-image-input').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      const statusEl = document.getElementById('scan-image-status');
+      if (!API_BRIDGE.active) {
+        statusEl.textContent = 'Run via START.sh / hosted server to scan screenshots.';
+        return;
+      }
+      statusEl.textContent = 'Scanning screenshot...';
+      try {
+        const fd = new FormData();
+        fd.append('file', file);
+        const res = await API_BRIDGE.request('/api/scan-slip/image', { method: 'POST', body: fd });
+        if (res.legs && res.legs.length) {
+          res.legs.forEach((l) => state.slip.push(l));
+          state.lastSimResult = null;
+          persistState();
+          document.getElementById('modal-scan').classList.add('hidden');
+          showToast(`Scanned ${res.legs.length} legs via ${res.method}`);
+          renderAll();
+        } else {
+          statusEl.textContent = res.error || 'No prop lines detected in image. Try pasting text below.';
+        }
+      } catch (err) {
+        statusEl.textContent = 'Scan failed: ' + err.message;
+      }
+    });
+
+    // Passcode form unlock
+    document.getElementById('form-passcode').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const code = document.getElementById('input-passcode').value;
+      const errEl = document.getElementById('passcode-error');
+      errEl.classList.add('hidden');
+      try {
+        const res = await fetch('/api/auth/unlock', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode: code }),
+        });
+        if (!res.ok) throw new Error('Invalid');
+        const data = await res.json();
+        API_BRIDGE.token = data.token || '';
+        try { sessionStorage.setItem('proppulse_token', API_BRIDGE.token); } catch {}
+        document.getElementById('passcode-overlay').classList.add('hidden');
+        await API_BRIDGE.hydrateAll();
+      } catch {
+        errEl.classList.remove('hidden');
+      }
+    });
+
+    // Auto-settle live API hook
+    document.addEventListener('click', async (e) => {
+      if (e.target.closest('[data-auto-settle]') && API_BRIDGE.active) {
+        try {
+          const res = await API_BRIDGE.request('/api/tickets/auto-settle', { method: 'POST' });
+          const ticketsData = await API_BRIDGE.request('/api/tickets');
+          if (ticketsData && Array.isArray(ticketsData.tickets)) state.loggedBets = ticketsData.tickets;
+          renderStats();
+          showToast(`Auto-settled ${res.settled} of ${res.checked} pending tickets`);
+        } catch {}
+      }
+    }, true);
+
+    if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+    API_BRIDGE.init();
   </script>
 </body>
 </html>
