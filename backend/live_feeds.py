@@ -138,9 +138,184 @@ def _parse_gamelog(sport: str, league: str, athlete_id: str) -> list[dict[str, A
     return list(reversed(rows))
 
 
+from concurrent.futures import ThreadPoolExecutor
+import re
+import gzip
+
+
+def _league_json(url, timeout=6):
+    key = "league_v1_" + url
+    cached = db.get_cache(key, max_age_seconds=600)
+    if cached is not None:
+        return cached
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Encoding": "gzip"})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        raw = response.read()
+        if response.headers.get("Content-Encoding") == "gzip":
+            raw = gzip.decompress(raw)
+        data = json.loads(raw)
+    db.set_cache(key, data)
+    return data
+
+
+def _parallel(items, work):
+    def safe(item):
+        try:
+            return work(item)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("league stats failed %s: %s", str(item)[:20], exc)
+            return []
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return [row for batch in pool.map(safe, items) for row in batch]
+
+
+def _league_players(league, games, day):
+    teams = {team: game for game in games for team in game["matchup"].split(" @ ")}
+    if not teams:
+        return []
+    def player(team, pid, name, pos, logs):
+        game = teams[team]
+        name = "".join(c for c in name if c.isalpha() or c in " .-'’")[:72]
+        if not name or not str(pid).isdigit() or len(logs) < 5:
+            return []
+        return [dict(id=f"{league}-{pid}", name=name, pos=re.sub("[^A-Z-]", "", pos or "")[:6],
+                     team=team, teamName=team, headshot="", injuryStatus="Unverified",
+                     league=league.upper(), gameId=game["id"], matchup=game["matchup"],
+                     gameTime=game["time"], logs=logs[-10:])]
+
+    if league == "nhl":
+        base = "https://api-web.nhle.com/v1"
+        year = day.year - int(day.month < 7)
+        season = f"{year}{year+1}"
+        def leaders(team):
+            skaters = _league_json(f"{base}/club-stats/{team}/{season}/2")["skaters"]
+            return [(team, p) for p in sorted(skaters, key=lambda x: x["points"], reverse=True)
+                    if p["gamesPlayed"] >= 5][:2]
+
+        def history(pair):
+            team, p = pair
+            pid = int(p["playerId"])
+            data = _league_json(f"{base}/player/{pid}/game-log/{season}/2")
+            rows = {}
+            for g in data["gameLog"]:
+                date = datetime.fromisoformat(g["gameDate"]).date()
+                if date >= day or g.get("teamAbbrev") != team:
+                    continue
+                opp = g["opponentAbbrev"]
+                if not re.fullmatch("[A-Z]{2,4}", opp):
+                    continue
+                rows[date] = dict(date=date.isoformat(), opp=opp, SOG=int(g["shots"]), PTS=int(g["points"]))
+            name = p["firstName"]["default"] + " " + p["lastName"]["default"]
+            return player(team, pid, name, p["positionCode"], [rows[d] for d in sorted(rows)])
+        return _parallel(_parallel(teams, leaders), history)
+
+    schedule = _league_json("https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json", timeout=15)
+    recent = {t: [] for t in teams}
+    for block in schedule["leagueSchedule"]["gameDates"]:
+        for g in block["games"]:
+            gid = str(g["gameId"])
+            if g.get("gameStatus") != 3 or not re.fullmatch("00[2456][0-9]{7}", gid):
+                continue
+            date = datetime.fromisoformat(g["gameDateTimeUTC"].replace("Z", "+00:00")).astimezone(ET).date()
+            if not 0 < (day-date).days <= 45:
+                continue
+            for side in ("homeTeam", "awayTeam"):
+                team = g[side]["teamTricode"]
+                if team in teams:
+                    recent[team].append((date, gid))
+    selected = {t: sorted(set(g), reverse=True)[:10] for t,g in recent.items()}
+
+    def box(pair):
+        date, gid = pair
+        g = _league_json(f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{gid}.json")["game"]
+        if g["gameStatus"] != 3 or str(g["gameId"]) != gid:
+            return []
+        rows = []
+        for side, other in (("homeTeam", "awayTeam"), ("awayTeam", "homeTeam")):
+            team, opp = g[side]["teamTricode"], g[other]["teamTricode"]
+            if pair not in selected.get(team, []) or not re.fullmatch("[A-Z]{2,4}", opp):
+                continue
+            for p in g[side]["players"]:
+                if str(p.get("played")) != "1":
+                    continue
+                s = p["statistics"]
+                points, reb, ast = int(s["points"]), int(s["reboundsTotal"]), int(s["assists"])
+                row = {"date":date.isoformat(), "opp":opp, "PTS":points, "REB":reb,
+                       "AST":ast, "PRA":points+reb+ast, "3PM":int(s["threePointersMade"])}
+                rows.append((team, p["personId"], p["name"], p.get("position"), row))
+        return rows
+
+    history = {}
+    for team, pid, name, pos, row in _parallel(sorted(set().union(*selected.values())), box):
+        history.setdefault((team,pid), {})[row["date"]] = (name,pos,row)
+    result = []
+    for (team,pid), entries in history.items():
+        if max(entries) != selected[team][0][0].isoformat():
+            continue
+        name, pos, _ = entries[max(entries)]
+        result.extend(player(team,pid,name,pos,[entries[d][2] for d in sorted(entries)]))
+    return result
+
+
+def _project(league, sport, athletes, all_props, source):
+    for a in athletes:
+        try:
+            logs = a.get("logs") or _parse_gamelog(sport, league, a["id"])
+        except Exception:
+            continue
+        if len(logs) < 5:
+            continue
+
+        if league == "nba":
+            candidates = [("PTS", "Points", 12.0), ("REB", "Rebounds", 4.5), ("AST", "Assists", 3.5), ("PRA", "Pts+Reb+Ast", 18.0), ("3PM", "3-Pointers", 1.5)]
+        elif league == "nfl":
+            if a["pos"] == "QB":
+                candidates = [("PASS_YDS", "Passing Yards", 150.0), ("RUSH_YDS", "Rushing Yards", 8.0)]
+            elif a["pos"] == "RB":
+                candidates = [("RUSH_YDS", "Rushing Yards", 25.0), ("REC_YDS", "Receiving Yards", 10.0)]
+            else:
+                candidates = [("REC_YDS", "Receiving Yards", 25.0), ("REC", "Receptions", 2.5)]
+        else:
+            candidates = [("SOG", "Shots on Goal", 1.8), ("PTS", "Points", 0.6)]
+
+        for stat_key, stat_label, min_avg in candidates:
+            vals = [g.get(stat_key, 0.0) for g in logs]
+            avg10 = statistics.mean(vals)
+            if avg10 < min_avg:
+                continue
+            avg5 = statistics.mean(vals[-5:])
+            std10 = statistics.stdev(vals) if len(vals) > 1 else max(1.0, avg10 * 0.25)
+            line = 0.5 if (league == "nhl" and stat_key == "PTS" and avg10 < 1.3) else _round_half(avg10)
+            proj = round(0.6 * avg10 + 0.4 * avg5, 2 if league == "nhl" else 1)
+            mkt_p = max(0.35, min(0.65, _norm_cdf((avg10 - line) / max(std10, 0.8))))
+            all_props.append({
+                "id": f"{league}_{a['id']}_{stat_key}",
+                "playerId": a["id"],
+                "player": a["name"],
+                "pos": a["pos"],
+                "team": a["team"],
+                "teamName": a["teamName"],
+                "headshot": a["headshot"],
+                "injuryStatus": a["injuryStatus"],
+                "league": a["league"],
+                "gameId": a["gameId"],
+                "matchup": a["matchup"],
+                "gameTime": a["gameTime"],
+                "statKey": stat_key,
+                "statLabel": stat_label,
+                "line": line,
+                "overOdds": _prob_to_american(min(0.92, mkt_p * 1.045)),
+                "underOdds": _prob_to_american(min(0.92, (1.0 - mkt_p) * 1.045)),
+                "oddsKind": "model_estimate",
+                "statsSource": source,
+                "projected": proj,
+                "std": round(std10, 2),
+                "games": [{"date": g["date"], "opp": g["opp"], "val": g[stat_key]} for g in logs],
+            })
+
 def build_daily_props(include_out: bool = False, force_refresh: bool = False) -> dict[str, Any]:
     slate_date = datetime.now(ET).date()
-    cache_key = f"daily_props_v4_{slate_date.isoformat()}_out_{int(include_out)}"
+    cache_key = f"daily_props_v5_{slate_date.isoformat()}_out_{int(include_out)}"
     if not force_refresh:
         cached = db.get_cache(cache_key, max_age_seconds=300)
         if cached and cached.get("slateDate") == slate_date.isoformat():
@@ -184,12 +359,21 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
             try:
                 if league in ("nba","nhl") and os.getenv("PROPPULSE_APPROVED_LEAGUE_FEEDS", "").lower() != "true":
                     raise ValueError("Independent league feed permission not confirmed")
-                games = fallback_schedule(league, slate_date, _fetch_json, _fetch_text)
+                games = fallback_schedule(league, slate_date, _league_json, _fetch_text)
                 all_games.extend(games)
                 schedule_sources[league.upper()] = {"nba": "NBA", "nhl": "NHL", "nfl": "nflverse"}[league]
+                if league in ("nba", "nhl"):
+                    players = _league_players(league, games, slate_date)
+                    before = len(all_props)
+                    _project(league, sport, players, all_props, league.upper())
+                    logging.getLogger(__name__).warning("%s league feed %d games %d estimates", league, len(games), len(all_props)-before)
+                    if len(all_props) > before or not games:
+                        feed_errors.pop()
+                    else:
+                        feed_errors[-1]["message"] = "No qualifying player logs"
             except Exception as fallback_exc:
                 logging.getLogger(__name__).warning("Schedule fallback failed for %s: %s", league, fallback_exc)
-                feed_errors.append({"league": league.upper(), "message": "Schedule fallback failed"})
+                feed_errors[-1]["message"] += "; alternate feed unavailable"
             continue
 
         injuries = fetch_injuries_map(sport, league)
@@ -239,66 +423,13 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                                 "league": league.upper(),
                             })
 
-        for a in athletes[:max_players]:
-            try:
-                logs = _parse_gamelog(sport, league, a["id"])
-            except Exception:
-                continue
-            if len(logs) < 5:
-                continue
-
-            if league == "nba":
-                candidates = [("PTS", "Points", 12.0), ("REB", "Rebounds", 4.5), ("AST", "Assists", 3.5), ("PRA", "Pts+Reb+Ast", 18.0), ("3PM", "3-Pointers", 1.5)]
-            elif league == "nfl":
-                if a["pos"] == "QB":
-                    candidates = [("PASS_YDS", "Passing Yards", 150.0), ("RUSH_YDS", "Rushing Yards", 8.0)]
-                elif a["pos"] == "RB":
-                    candidates = [("RUSH_YDS", "Rushing Yards", 25.0), ("REC_YDS", "Receiving Yards", 10.0)]
-                else:
-                    candidates = [("REC_YDS", "Receiving Yards", 25.0), ("REC", "Receptions", 2.5)]
-            else:
-                candidates = [("SOG", "Shots on Goal", 1.8), ("PTS", "Points", 0.6)]
-
-            for stat_key, stat_label, min_avg in candidates:
-                vals = [g.get(stat_key, 0.0) for g in logs]
-                avg10 = statistics.mean(vals)
-                if avg10 < min_avg:
-                    continue
-                avg5 = statistics.mean(vals[-5:])
-                std10 = statistics.stdev(vals) if len(vals) > 1 else max(1.0, avg10 * 0.25)
-                line = 0.5 if (league == "nhl" and stat_key == "PTS" and avg10 < 1.3) else _round_half(avg10)
-                proj = round(0.6 * avg10 + 0.4 * avg5, 2 if league == "nhl" else 1)
-                mkt_p = max(0.35, min(0.65, _norm_cdf((avg10 - line) / max(std10, 0.8))))
-                all_props.append({
-                    "id": f"{league}_{a['id']}_{stat_key}",
-                    "playerId": a["id"],
-                    "player": a["name"],
-                    "pos": a["pos"],
-                    "team": a["team"],
-                    "teamName": a["teamName"],
-                    "headshot": a["headshot"],
-                    "injuryStatus": a["injuryStatus"],
-                    "league": a["league"],
-                    "gameId": a["gameId"],
-                    "matchup": a["matchup"],
-                    "gameTime": a["gameTime"],
-                    "statKey": stat_key,
-                    "statLabel": stat_label,
-                    "line": line,
-                    "overOdds": _prob_to_american(min(0.92, mkt_p * 1.045)),
-                    "underOdds": _prob_to_american(min(0.92, (1.0 - mkt_p) * 1.045)),
-                    "oddsKind": "model_estimate",
-                    "statsSource": "ESPN",
-                    "projected": proj,
-                    "std": round(std10, 2),
-                    "games": [{"date": g["date"], "opp": g["opp"], "val": g[stat_key]} for g in logs],
-                })
+        _project(league, sport, athletes[:max_players], all_props, "ESPN")
 
     payload = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "slateDate": slate_date.isoformat(),
         "scheduleSources": schedule_sources,
-        "source": "nflverse and ESPN; player prices are model estimates, not live sportsbook quotes",
+        "source": "nflverse, league feeds and ESPN; player prices are model estimates, not live sportsbook quotes",
         "feedErrors": feed_errors,
         "games": all_games,
         "props": all_props,
