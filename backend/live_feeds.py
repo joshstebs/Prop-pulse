@@ -199,55 +199,62 @@ def _bx_nba(day):
     teams = {t:g for g in games for t in g["matchup"].split(" @ ")}
     if not teams:
         return [], []
-    previous = _parallel([day-timedelta(days=i) for i in range(1,24)], slate)
-    selected = {t: sorted({(d,g["id"]) for d,g in previous if t in g["matchup"].split(" @ ")},
-                          reverse=True)[:10] for t in teams}
-
-    def box(pair):
-        date, key = pair
-        event = key.split(":")[1]
-        data = _league_json(base + "game?league=nba&event=" + event)
-        score = data["box_score"]
-        meta = score["game"]
-        if (data.get("stale") or str(meta["id"]) != event or meta["state"] != "post"
-                or datetime.fromisoformat(meta["date"].replace("Z","+00:00")).astimezone(ET).date() != date):
-            return []
-        rows = []
-        for side in score["players"]:
-            team = side["abbr"]
-            if pair not in selected.get(team, []):
-                continue
-            opp = meta["away" if meta["home"]["abbr"] == team else "home"]["abbr"]
-            if not re.fullmatch("[A-Z]{2,4}", opp):
-                continue
-            for p in side["athletes"]:
-                if p["dnp"] or not p["stats"]:
-                    continue
-                stats = dict(zip(side["columns"], p["stats"]))
-                try:
-                    pts, reb, ast = [int(stats[k]) for k in ("PTS","REB","AST")]
-                    threes = int(stats["3PT"].split("-")[0])
-                except (KeyError,ValueError,TypeError,AttributeError):
-                    continue
-                name = "".join(c for c in p["name"] if c.isalpha() or c in " .-’'")[:72]
-                if name:
-                    rows.append((team, name, p["position"], {"date":date.isoformat(), "opp":opp,
-                                 "PTS":pts,"REB":reb,"AST":ast,"3PM":threes,"PRA":pts+reb+ast}))
-        return rows
-
+    import csv
+    import io
+    import zipfile
+    year = day.year - int(day.month < 7)
+    season = f"{year}-{(year+1)%100:02}"
+    key = "bx_history_" + season
+    cached = db.get_cache(key, max_age_seconds=7200)
+    if not cached:
+        prefix = "https://ballexclusives.com/wp-content/uploads/btl-data/seasons/"
+        url = prefix + f"nba-{season}/btl-nba-{season}.zip"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent":UA}), timeout=15) as response:
+            raw = response.read(25000001)
+        if len(raw)>25000000:
+            raise ValueError("Season archive exceeds limit")
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            info = next(f for f in archive.infolist() if f.filename.split("/")[-1]=="players.csv")
+            if info.file_size > 20000000:
+                raise ValueError("Player table exceeds limit")
+            with archive.open(info) as stream:
+                reader = csv.DictReader(io.TextIOWrapper(stream, encoding="utf-8-sig"))
+                logging.getLogger(__name__).warning("NBA league feed columns %s", reader.fieldnames)
+                rows = list(reader)
+        cached = {"rows":rows}
+        db.set_cache(key,cached)
     history = {}
-    for team,name,pos,row in _parallel(sorted(set().union(*selected.values())), box):
-        history.setdefault((team,name), {})[row["date"]] = (pos,row)
+    selected = {}
+    for raw in cached["rows"]:
+        r = {k.lower():v for k,v in raw.items() if k}
+        team = r.get("team_abbr")
+        if team not in teams:
+            continue
+        date = datetime.fromisoformat(r["date"][:10]).date()
+        if not 0 < (day-date).days <= 45:
+            continue
+        try:
+            pts, reb, ast = [int(r[k]) for k in ("pts","reb","ast")]
+            threes = int(r["3pt"].split("-")[0])
+        except (KeyError,ValueError,AttributeError):
+            continue
+        name = "".join(c for c in (r.get("player") or r.get("player_name") or r.get("name") or "") if c.isalpha() or c in " .-’'")[:72]
+        opp = r.get("opponent_abbr","")
+        if not name or not re.fullmatch("[A-Z]{2,4}",opp):
+            continue
+        row = {"date":date.isoformat(),"opp":opp,"PTS":pts,"REB":reb,"AST":ast,"PRA":pts+reb+ast,"3PM":threes}
+        history.setdefault((team,name), {})[row["date"]] = (r.get("position"),row)
+        selected[team] = max(date,selected.get(team,date))
     players = []
     for (team,name),entries in history.items():
-        if len(entries) < 5 or max(entries) != selected[team][0][0].isoformat():
+        if len(entries)<5 or max(entries)!=selected[team].isoformat() or (day-selected[team]).days>7:
             continue
         game = teams[team]
         pid = "bx-" + sha256((team+"|"+name).encode()).hexdigest()[:16]
         players.append(dict(id=pid, name=name, pos=re.sub("[^A-Z-]", "", entries[max(entries)][0] or "")[:6],
                             team=team, teamName=team, headshot="", injuryStatus="Unverified",
                             league="NBA", gameId=game["id"], matchup=game["matchup"],
-                            gameTime=game["time"], logs=[entries[d][1] for d in sorted(entries)]))
+                            gameTime=game["time"], logs=[entries[d][1] for d in sorted(entries)[-10:]]))
     return games, players
 
 
@@ -445,12 +452,13 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                     try:
                         games, players = _bx_nba(slate_date)
                         if games and not players:
-                            raise ValueError("NBA history unavailable")
+                            feed_errors[-1]["message"] = "NBA history unavailable"
                         _project(league, sport, players, all_props, "Ball Exclusives")
                         all_games.extend(games)
                         schedule_sources["NBA"] = "Ball Exclusives"
                         logging.getLogger(__name__).warning("NBA league feed %d games %d players", len(games), len(players))
-                        feed_errors.pop()
+                        if players or not games:
+                            feed_errors.pop()
                         continue
                     except Exception as bx_error:
                         logging.getLogger(__name__).warning("NBA alternate failed: %s", bx_error)
