@@ -169,6 +169,88 @@ def _parallel(items, work):
         return [row for batch in pool.map(safe, items) for row in batch]
 
 
+def _bx_nba(day):
+    """Use dated Ball Exclusives schedules and completed prior games only."""
+    from datetime import timedelta
+    from hashlib import sha256
+    from schedule_fallback import _game
+    base = "https://ballexclusives.com/wp-json/btl-data/v1/"
+
+    def slate(date):
+        stamp = date.strftime("%Y%m%d")
+        data = _league_json(base + "slate?league=nba&date=" + stamp)
+        if data.get("stale") or data["date"] != stamp or data["league"] != "nba":
+            raise ValueError("Invalid NBA slate")
+        result = []
+        for row in data["games"]:
+            start = datetime.fromisoformat(row["start"].replace("Z", "+00:00"))
+            if not start.tzinfo or start.astimezone(ET).date() != date or not str(row["id"]).isdigit():
+                continue
+            if date < day and row["state"] != "post":
+                continue
+            if "postpon" in row["detail"].lower() or "cancel" in row["detail"].lower():
+                continue
+            game = _game("NBA", "bx", row["id"], row["away"]["abbr"], row["home"]["abbr"],
+                         start.astimezone(ET).strftime("%I:%M %p ET"))
+            result.append((date,game))
+        return result
+
+    games = [g for _,g in slate(day)]
+    teams = {t:g for g in games for t in g["matchup"].split(" @ ")}
+    if not teams:
+        return [], []
+    previous = _parallel([day-timedelta(days=i) for i in range(1,24)], slate)
+    selected = {t: sorted({(d,g["id"]) for d,g in previous if t in g["matchup"].split(" @ ")},
+                          reverse=True)[:10] for t in teams}
+
+    def box(pair):
+        date, key = pair
+        event = key.split(":")[1]
+        data = _league_json(base + "game?league=nba&event=" + event)
+        score = data["box_score"]
+        meta = score["game"]
+        if (data.get("stale") or str(meta["id"]) != event or meta["state"] != "post"
+                or datetime.fromisoformat(meta["date"].replace("Z","+00:00")).astimezone(ET).date() != date):
+            return []
+        rows = []
+        for side in score["players"]:
+            team = side["abbr"]
+            if pair not in selected.get(team, []):
+                continue
+            opp = meta["away" if meta["home"]["abbr"] == team else "home"]["abbr"]
+            if not re.fullmatch("[A-Z]{2,4}", opp):
+                continue
+            for p in side["athletes"]:
+                if p["dnp"] or not p["stats"]:
+                    continue
+                stats = dict(zip(side["columns"], p["stats"]))
+                try:
+                    pts, reb, ast = [int(stats[k]) for k in ("PTS","REB","AST")]
+                    threes = int(stats["3PT"].split("-")[0])
+                except (KeyError,ValueError,TypeError,AttributeError):
+                    continue
+                name = "".join(c for c in p["name"] if c.isalpha() or c in " .-’'")[:72]
+                if name:
+                    rows.append((team, name, p["position"], {"date":date.isoformat(), "opp":opp,
+                                 "PTS":pts,"REB":reb,"AST":ast,"3PM":threes,"PRA":pts+reb+ast}))
+        return rows
+
+    history = {}
+    for team,name,pos,row in _parallel(sorted(set().union(*selected.values())), box):
+        history.setdefault((team,name), {})[row["date"]] = (pos,row)
+    players = []
+    for (team,name),entries in history.items():
+        if len(entries) < 5 or max(entries) != selected[team][0][0].isoformat():
+            continue
+        game = teams[team]
+        pid = "bx-" + sha256((team+"|"+name).encode()).hexdigest()[:16]
+        players.append(dict(id=pid, name=name, pos=re.sub("[^A-Z-]", "", entries[max(entries)][0] or "")[:6],
+                            team=team, teamName=team, headshot="", injuryStatus="Unverified",
+                            league="NBA", gameId=game["id"], matchup=game["matchup"],
+                            gameTime=game["time"], logs=[entries[d][1] for d in sorted(entries)]))
+    return games, players
+
+
 def _league_players(league, games, day):
     teams = {team: game for game in games for team in game["matchup"].split(" @ ")}
     if not teams:
@@ -359,6 +441,19 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
             try:
                 if league in ("nba","nhl") and os.getenv("PROPPULSE_APPROVED_LEAGUE_FEEDS", "").lower() != "true":
                     raise ValueError("Independent league feed permission not confirmed")
+                if league == "nba":
+                    try:
+                        games, players = _bx_nba(slate_date)
+                        if games and not players:
+                            raise ValueError("NBA history unavailable")
+                        _project(league, sport, players, all_props, "Ball Exclusives")
+                        all_games.extend(games)
+                        schedule_sources["NBA"] = "Ball Exclusives"
+                        logging.getLogger(__name__).warning("NBA league feed %d games %d players", len(games), len(players))
+                        feed_errors.pop()
+                        continue
+                    except Exception as bx_error:
+                        logging.getLogger(__name__).warning("NBA alternate failed: %s", bx_error)
                 games = fallback_schedule(league, slate_date, _league_json, _fetch_text)
                 all_games.extend(games)
                 schedule_sources[league.upper()] = {"nba": "NBA", "nhl": "NHL", "nfl": "nflverse"}[league]
@@ -429,7 +524,7 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "slateDate": slate_date.isoformat(),
         "scheduleSources": schedule_sources,
-        "source": "nflverse, league feeds and ESPN; player prices are model estimates, not live sportsbook quotes",
+        "source": "nflverse, Ball Exclusives, league feeds and ESPN; player prices are model estimates, not live sportsbook quotes",
         "feedErrors": feed_errors,
         "games": all_games,
         "props": all_props,
