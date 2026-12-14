@@ -8,6 +8,8 @@ on:
   push:
     branches:
       - fix/dated-slate-provider-recovery
+      - fix/pin-provider-regression-source
+      - main
 permissions:
   contents: read
 jobs:
@@ -18,7 +20,7 @@ jobs:
       - name: Download source tarball
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REF: ${{ github.head_ref || github.ref_name }}
+          REF: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           encoded_ref="$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["REF"], safe=""))')"
