@@ -56,7 +56,7 @@ def parse_slip_text(raw_text: str, default_league: str = "NBA", default_matchup:
                 "side": side,
                 "line": val,
                 "odds": odds,
-                "trueProb": 0.54,
+                "explicitPrice":bool(odds_raw), "trueProb": 0.5,
             }
         )
     return legs
@@ -65,7 +65,7 @@ def parse_slip_text(raw_text: str, default_league: str = "NBA", default_matchup:
 def scan_slip_image_bytes(image_bytes: bytes, content_type: str = "image/png") -> dict[str, Any]:
     """Extract legs from a bet slip screenshot using Claude Vision (if key set) or pytesseract."""
     anthropic_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if anthropic_key:
+    if anthropic_key and os.getenv("PROPPULSE_VISION_OPT_IN")=="true":
         b64 = base64.b64encode(image_bytes).decode("ascii")
         body = json.dumps(
             {

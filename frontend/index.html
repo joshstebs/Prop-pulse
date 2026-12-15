@@ -11,7 +11,7 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
   <script>
-    tailwind.config = {
+    if (window.tailwind) tailwind.config = {
       darkMode: 'class',
       theme: {
         extend: {
@@ -115,7 +115,7 @@
             <span class="text-base sm:text-lg font-extrabold italic tracking-tight text-slate-100">Prop<span class="text-accent">Pulse</span></span>
             <span class="hidden sm:inline-flex items-center rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[10px] font-bold text-accent">Zero-Key</span>
           </div>
-          <p class="text-[11px] text-slate-400" id="feed-status-label">Loading current slate</p><p class="text-[10px] text-amber-300">Player odds are model estimates, not sportsbook prices</p>
+          <p class="text-[11px] text-slate-400" id="feed-status-label">Loading current slate</p><p class="text-[10px] text-amber-300">Fair odds are estimates. Manual and feed prices expire in 15 minutes.</p>
         </div>
       </div>
 
@@ -186,14 +186,14 @@
               <div class="relative z-10 flex items-end justify-between gap-3">
                 <div>
                   <h1 class="text-xl sm:text-2xl font-extrabold italic tracking-tight text-white">Tonight's Best Props</h1>
-                  <p class="mt-0.5 text-xs text-slate-300">Top L10 hit rates, model edges, and correlated SGP picks across tonight's slate.</p>
+                  <p class="mt-0.5 text-xs text-slate-300">Top L10 hit rates, priced edges, and correlated SGP picks across tonight's slate.</p>
                 </div>
                 <span class="hidden sm:inline-flex shrink-0 items-center gap-1 rounded-full border border-accent/40 bg-canvas/60 px-3 py-1 text-[11px] font-bold text-accent tabular-nums" id="hero-slate-badge">56 Live Props</span>
               </div>
               <div id="spotlight-carousel" class="relative z-10 mt-3.5 flex gap-3 overflow-x-auto no-scrollbar pb-1 snap-x"></div>
             </div>
 
-            <!-- Featured Same-Game Prop Bundle Card -->
+            <!-- Featured Same-Game Simulation Card -->
             <div id="featured-sgp-card"></div>
           </div>
 
@@ -211,6 +211,7 @@
         </section>
 
         <!-- VIEW: MY STATS -->
+        <section id="performance" class="hidden"></section>
         <section id="view-stats" class="hidden space-y-4"></section>
 
         <!-- VIEW: MOBILE BET SLIP TAB -->
@@ -282,7 +283,7 @@
         <label for="sort-props" class="block text-xs font-bold text-slate-300">Sort Props By</label>
         <select id="sort-props" class="h-11 w-full rounded-xl border border-line bg-canvas px-3 text-sm font-semibold text-slate-100">
           <option value="hitRate">Highest Hit Rate</option>
-          <option value="edge">Best Model Edge %</option>
+          <option value="edge">Best Over edge (priced only)</option><option value="underEdge">Best Under edge (priced only)</option><option value="ev">Best Over EV (priced only)</option><option value="underEV">Best Under EV (priced only)</option>
           <option value="projected">Highest Projection</option>
           <option value="line">Highest Line</option>
         </select>
@@ -410,7 +411,7 @@
             <span class="rounded-lg bg-elevated px-2.5 py-1 text-[11px] text-accent">Choose Image</span>
           </label>
           <input id="scan-image-input" type="file" accept="image/*" class="hidden" />
-          <p id="scan-image-status" class="text-[11px] text-slate-400">Supports Claude Vision (ANTHROPIC_API_KEY) or offline Tesseract OCR.</p>
+          <p id="scan-image-status" class="text-[11px] text-slate-400">Local Tesseract OCR by default. Check extracted prices before saving.</p>
         </div>
         <button type="submit" class="btn-accent h-11 w-full rounded-xl text-sm">Parse & Add Text Legs</button>
       </form>
@@ -690,6 +691,148 @@
     // =========================================================================
     // 4. ANALYTICS & SVG RADIAL RING HELPERS
     // =========================================================================
+    function marketPrice(prop, line, side) {
+      const key = side==='Over' ? 'o' : 'u';
+      const now = Date.now()/1000;
+      if (!(Date.parse(prop.startTime)>Date.now())) return null;
+      return (prop.quotes||[]).filter(q=>q.line===line && q[key]!=null &&
+        q.observed<=now+5 && now-q.observed<900).sort((a,b)=>b[key]-a[key])[0] || null;
+    }
+
+    function applyQuotes(p, quotes) {
+      p.quotes = quotes;
+      const current = quotes.find(q=>marketPrice(p,q.line,'Over') || marketPrice(p,q.line,'Under'));
+      p.line = current?.line ?? p.modelLine;
+    }
+
+    function edgeLabel(m) {
+      return m.edgePct==null ? 'Model only' :
+        m.side+' '+(m.edgePct>=0?'+':'')+m.edgePct.toFixed(1)+' pp '+(m.quote.o && m.quote.u?'vs fair':'vs break-even');
+    }
+
+    function marketPanel(p,m,side) {
+      const q=m.quote, input='min-w-0 w-full rounded-lg bg-canvas border border-line px-2 py-2';
+      const signs = n=> n==null ? '—' : BetIQ.formatAmerican(n);
+      const details = (p.quotes||[]).map(x=>{
+        const stale = Date.now()/1000-x.observed>=900;
+        const key=side==='Over'?'o':'u', old=key==='o'?x.openOver:x.openUnder;
+        const before=computePropMetrics({...p,quotes:[]},x.opening,side).modelProb;
+        const after=computePropMetrics({...p,quotes:[]},x.line,side).modelProb;
+        const lost=old && before*BetIQ.americanToDecimal(old)>1 && x[key] && after*BetIQ.americanToDecimal(x[key])<=1;
+        return '<div class="rounded-lg bg-canvas p-2">'+x.book+' · '+x.origin+' · '+new Date(x.observed*1000).toLocaleTimeString()+
+          (stale?' · EXPIRED':'')+'<br>First '+x.opening+' ('+signs(x.openOver)+' / '+signs(x.openUnder)+') → '+x.line+' ('+signs(x.o)+' / '+signs(x.u)+')'+
+          (lost?' · Positive EV lost':'')+' <button type="button" class="text-accent" data-alt-line="'+x.line+'">View line</button></div>';
+      }).join('');
+      return `<section class="rounded-2xl border border-line bg-elevated p-3 space-y-2 text-xs">
+        <div class="flex justify-between font-bold"><span>Projection breakdown</span><span class="text-accent">${p.coverage} data · ${p.sample} recent / ${p.historyCount} history</span></div>
+        <div class="flex flex-wrap gap-1">${Object.entries(p.factors).map(([k,v])=>`<span class="bg-canvas rounded-md px-2 py-1">${k} ${v>0 && k!=='History'?'+':''}${v.toFixed(2)}</span>`).join('')}</div>
+        <p>Only listed factors contribute. Missing inputs are omitted. Adjustments capped at ±35%.</p>
+        <p>${p.statsSource} · ${p.injuryStatus||'Availability unconfirmed'} · ${p.version}</p>
+        <p>${side} ${(100*m.modelProb).toFixed(1)}% on decisions · Push ${(100*m.push).toFixed(1)}% · Lean ${m.modelProb===.5?'Even':m.modelProb>.5?side:side==='Over'?'Under':'Over'}</p>
+        <div class="font-bold text-accent">${q?'Best '+side+' · '+q.book+' · '+q.origin+' · EV '+m.ev.toFixed(1)+'%':'Model only · no current '+side+' price at this line'}</div>
+        ${details}
+        <form id="market-form" class="space-y-2">
+          <div class="grid grid-cols-2 gap-2">
+            <label>Book<input class="${input}" name="book" required maxlength="40" placeholder="Sportsbook"></label>
+            <label>Line<input class="${input}" name="line" required type="number" step=".5" min="0" value="${m.line}"></label>
+            <label>Over<input class="${input}" name="over" type="number" placeholder="-110"></label>
+            <label>Under<input class="${input}" name="under" type="number" placeholder="+105"></label>
+          </div>
+          <button class="btn-accent rounded-xl w-full py-2">Save current manual price</button>
+          <p class="text-slate-400">Enter one or both sides observed now. Prices expire after 15 minutes. First means first recorded here.</p>
+        </form>
+      </section>`;
+    }
+
+    async function saveMarket(p, data) {
+      const result=await API_BRIDGE.request('/api/market',{method:'POST',
+        body:JSON.stringify({...data,forecast:p.forecastId,observedAt:new Date().toISOString()})});
+      applyQuotes(p,result.quotes);
+    }
+
+    document.addEventListener('submit',async e=>{
+      if(e.target.id!=='market-form') return;
+      e.preventDefault();
+      const p=state.props.find(x=>x.id===state.selectedPropId);
+      const fields=Object.fromEntries(new FormData(e.target));
+      try {
+        await saveMarket(p,{book:fields.book,line:+fields.line,over:fields.over?+fields.over:null,under:fields.under?+fields.under:null});
+        if(state.selectedPropId===p.id) state.selectedAltLine=+fields.line;
+        renderAll();
+        showToast('Manual price saved');
+      } catch {showToast('Check book, line, American odds and game time','warn');}
+    });
+
+    async function importSlipPrices(button) {
+      const book=button.parentElement.querySelector('[data-scan-book]').value.trim();
+      if(!book) return showToast('Enter a sportsbook name first','warn');
+      const groups=new Map();
+      for(const l of state.slip){
+        if(!l.scanned || l.unmatched || !l.explicitPrice) continue;
+        const p=state.props.find(x=>x.id===l.propId && x.gameId===l.gameId);
+        if(!p) continue;
+        const k=p.forecastId+'|'+l.line;
+        const group=groups.get(k)||{p,quote:{book,line:l.line}};
+        group.quote[l.side.toLowerCase()]=l.odds;
+        groups.set(k,group);
+      }
+      let saved=0;
+      for(const {p,quote} of groups.values()){
+        try {
+          await saveMarket(p,quote);
+          for(const l of state.slip.filter(l=>l.scanned && l.propId===p.id && l.line===quote.line && l.odds===quote[l.side.toLowerCase()])){
+            l.priceSource='manual'; l.observed=Date.now()/1000;
+          }
+          persistState();
+          saved++;
+        } catch {}
+      }
+      renderAll();
+      showToast(saved+' current prices saved from matched slip lines');
+    }
+
+    document.addEventListener('click',e=>{
+      const button=e.target.closest('[data-import-prices]');
+      if(button) importSlipPrices(button);
+    });
+    function matchScan(leg,priced) {
+      const clean=s=>s.toLowerCase().replace(/[^a-z0-9]/g,'').replace(/^shots$/,'shotsongoal');
+      const matches=state.props.filter(p=>p.league===leg.league && clean(p.player)===clean(leg.player) && clean(p.statLabel)===clean(leg.statLabel));
+      if(matches.length!==1) return {...leg,unmatched:true,priceSource:'unconfirmed'};
+      const p=matches[0];
+      const m=computePropMetrics(p,leg.line,leg.side);
+      return {...leg,scanned:true,explicitPrice:priced,player:p.player,gameId:p.gameId,playerId:p.playerId,team:p.team,matchup:p.matchup,
+        slateDate:p.slateDate,statLabel:p.statLabel,propId:p.id,trueProb:m.modelProb,
+        priceSource:'unconfirmed',observed:Date.now()/1000,startTime:p.startTime};
+    }
+
+    async function performancePanel() {
+      const box=document.getElementById('performance');
+      const pct=n=>n==null?'—':(n*100).toFixed(1)+'%';
+      try {
+        const {rows}=await API_BRIDGE.request('/api/performance');
+        box.innerHTML=`<div class="glass-card rounded-2xl p-4 space-y-3">
+          <div class="flex justify-between"><h2 class="font-bold text-lg">Model performance</h2><button id="reload-performance" class="text-accent text-xs">Refresh</button></div>
+          <p class="text-xs text-slate-400">First pregame forecast per market and version. Paper ROI uses one unit on the model lean at the first recorded price for each source. Pushes excluded. Lower error and Brier scores are better.</p>
+          ${rows.length?'':'<p>Open a pregame slate to start tracking forecasts.</p>'}
+          ${rows.map(r=>`<article class="rounded-xl bg-canvas p-3 space-y-1 text-xs">
+            <strong>${r.league} · ${r.market} · ${r.origin} · ${r.version}</strong>
+            <div>${r.decisions} decisions · ${r.pending} pending · ${r.pushes} pushes</div>
+            <div>Accuracy ${pct(r.accuracy)} · Forecast ${pct(r.confidence)} · Brier ${r.brier??'—'}</div>
+            <div>Mean absolute error ${r.mae??'—'} · Previous model ${r.baseline??'—'} · ROI ${pct(r.roi)} (${r.priced} priced)</div>
+            ${r.decisions>=30 && r.confidence-r.accuracy>.05?'<p class="text-warn">Review overconfidence</p>':''}
+            <details><summary class="text-accent">Error reduction by factor</summary>${r.factors.map(f=>`<p>${f.name} · ${f.gain} units (${f.n}) ${f.review?'· Review weight':''}</p>`).join('')}</details>
+          </article>`).join('')}</div>`;
+        document.getElementById('reload-performance').onclick=performancePanel;
+      } catch {box.textContent='Performance history unavailable.';}
+    }
+
+    function pricedSingle() {
+      const l=state.slip[0];
+      return state.slip.length===1 && ['manual','feed'].includes(l.priceSource) && !l.unmatched &&
+        !Number.isInteger(l.line) && Date.now()/1000-l.observed<900 && Date.parse(l.startTime)>Date.now();
+    }
+
     function computePropMetrics(prop, lineOverride = null, side = 'Over') {
       const line = lineOverride !== null ? Number(lineOverride) : prop.line;
       const games = prop.games || [];
@@ -698,33 +841,33 @@
       const isHit = (v) => (side === 'Over' ? v > line : v < line);
       const l10Hits = l10Games.filter((g) => isHit(g.val)).length;
       const l5Hits = l5Games.filter((g) => isHit(g.val)).length;
-      const l10Rate = l10Games.length ? (l10Hits / l10Games.length) * 100 : 0;
-      const l5Rate = l5Games.length ? (l5Hits / l5Games.length) * 100 : 0;
       const avg10 = l10Games.length ? l10Games.reduce((s, g) => s + g.val, 0) / l10Games.length : prop.projected;
 
-      const pOver = BetIQ.pOverLine(prop.projected, prop.std, line);
-      const modelProb = side === 'Over' ? pOver : 1 - pOver;
-
-      let overOdds = prop.overOdds;
-      let underOdds = prop.underOdds;
-      if (lineOverride !== null && lineOverride !== prop.line) {
-        const shiftP = BetIQ.pOverLine(prop.projected, prop.std, line);
-        overOdds = BetIQ.decimalToAmerican(1 / Math.min(0.93, shiftP * 1.045));
-        underOdds = BetIQ.decimalToAmerican(1 / Math.min(0.93, (1 - shiftP) * 1.045));
-      }
-
-      const devig = BetIQ.devig2Way(overOdds, underOdds);
-      const fairProb = side === 'Over' ? devig.pOver : devig.pUnder;
-      const edgePct = (modelProb - fairProb) * 100;
+      const cdf = x => .5*(1+BetIQ.erf((x-prop.projected)/(Math.max(.75,prop.std)*Math.SQRT2)));
+      const win = 1-cdf(Math.floor(line)+.5), loss=cdf(Math.ceil(line)-.5);
+      const push = Math.max(0,1-win-loss);
+      const pOver = Math.max(.06,Math.min(.94,win/(win+loss)));
+      const modelProb = side==='Over'?pOver:1-pOver;
+      const over = marketPrice(prop,line,'Over'), under=marketPrice(prop,line,'Under');
+      const overOdds = over?.o ?? BetIQ.decimalToAmerican(1/pOver);
+      const underOdds = under?.u ?? BetIQ.decimalToAmerican(1/(1-pOver));
+      const quote = side==='Over'?over:under;
+      const dec = BetIQ.americanToDecimal(side==='Over'?overOdds:underOdds);
+      const devig = quote?.o && quote?.u ? BetIQ.devig2Way(quote.o,quote.u):null;
+      const fairProb = devig ? (side==='Over'?devig.pOver:devig.pUnder) : quote?1/dec:null;
+      const edgePct = quote ? (modelProb-fairProb)*100:null;
+      const ev = quote ? (modelProb*dec-1)*(1-push)*100:null;
+      const decisions = sample=>sample.filter(g=>g.val!==line).length;
+      const n5=decisions(l5Games), n10=decisions(l10Games);
       const fairOdds = BetIQ.decimalToAmerican(1 / Math.max(0.05, Math.min(0.95, modelProb)));
 
       return {
-        line, l10Hits, l10Total: l10Games.length, l10Rate, l5Hits, l5Total: l5Games.length, l5Rate,
+        line, l10Hits, l10Total:n10, l10Rate:n10?100*l10Hits/n10:0, l5Hits, l5Total:n5, l5Rate:n5?100*l5Hits/n5:0,
         avg10: Math.round(avg10 * 10) / 10,
         activeHits: state.lookback === 5 ? l5Hits : l10Hits,
-        activeTotal: state.lookback === 5 ? l5Games.length : l10Games.length,
-        activeRate: state.lookback === 5 ? l5Rate : l10Rate,
-        modelProb, fairProb, edgePct, overOdds, underOdds, fairOdds, vigPct: devig.vigPct,
+        activeTotal: state.lookback === 5 ? n5 : n10,
+        activeRate: state.lookback === 5 ? (n5?100*l5Hits/n5:0) : (n10?100*l10Hits/n10:0),
+        modelProb, fairProb, edgePct, overOdds, underOdds, fairOdds, quote, push, ev, side, vigPct: devig?.vigPct,
       };
     }
 
@@ -809,7 +952,7 @@
         legKey: `${prop.id}_Over_${prop.line}`,
         propId: prop.id, playerId: prop.playerId, player: prop.player, team: prop.team,
         headshot: prop.headshot, league: prop.league, gameId: prop.gameId, matchup: prop.matchup,
-        statLabel: prop.statLabel, side: 'Over', line: prop.line, odds: prop.overOdds, trueProb: m.modelProb,
+        statLabel: prop.statLabel, side: 'Over', line: prop.line, odds: m.overOdds, trueProb: m.modelProb, priceSource:m.quote?.origin||"model", observed:m.quote?.observed, startTime:prop.startTime, slateDate:prop.slateDate,
       }));
       const ev = BetIQ.evaluateSlip(legs, 'none', 25, state.bankroll, state.bookVoidRule);
       return { legs, ev, matchup: legs[0].matchup, league: legs[0].league, gameTime: bestGroup[0].prop.gameTime };
@@ -841,6 +984,7 @@
           legKey, propId: prop.id, playerId: prop.playerId, player: prop.player, team: prop.team,
           headshot: prop.headshot, league: prop.league, gameId: prop.gameId, matchup: prop.matchup,
           statLabel: prop.statLabel, side, line: m.line,
+          priceSource:m.quote?.origin||'model', observed:m.quote?.observed, startTime:prop.startTime, slateDate:prop.slateDate,
           odds: side === 'Over' ? m.overOdds : m.underOdds, trueProb: m.modelProb,
         };
         if (samePropIdx >= 0) {
@@ -867,7 +1011,7 @@
       const leg = state.slip.find((l) => l.legKey === legKey);
       const n = parseInt(newOdds, 10);
       if (leg && Number.isFinite(n) && (n <= -100 || n >= 100)) {
-        leg.odds = n;
+        leg.odds = n; leg.explicitPrice=true; leg.priceSource='manual'; leg.observed=Date.now()/1000;
         persistState();
         renderSlip();
       }
@@ -876,6 +1020,7 @@
     function logCurrentBet() {
       const ev = BetIQ.evaluateSlip(state.slip, state.promoType, state.stake, state.bankroll, state.bookVoidRule);
       if (!ev) return;
+      if (!pricedSingle() && !window.confirm('Prices or payouts may be simulated. Have you checked the actual ticket and payout?')) return;
       const bet = {
         id: 'bet_' + Date.now(),
         createdAt: new Date().toISOString().slice(0, 10),
@@ -995,10 +1140,12 @@
           }
           return true;
         })
-        .map((p) => ({ prop: p, m: computePropMetrics(p, null, 'Over') }))
+        .map((p) => ({ prop: p, m: computePropMetrics(p, null, state.sortBy.startsWith('under')?'Under':'Over') }))
+        .filter(x=>!['edge','underEdge','ev','underEV'].includes(state.sortBy)||x.m.quote)
         .sort((a, b) => {
           if (state.sortBy === 'hitRate') return b.m.activeRate - a.m.activeRate || b.m.edgePct - a.m.edgePct;
-          if (state.sortBy === 'edge') return Math.abs(b.m.edgePct) - Math.abs(a.m.edgePct);
+          if (['edge','underEdge'].includes(state.sortBy)) return b.m.edgePct-a.m.edgePct;
+          if (['ev','underEV'].includes(state.sortBy)) return b.m.ev-a.m.ev;
           if (state.sortBy === 'projected') return b.prop.projected - a.prop.projected;
           return b.prop.line - a.prop.line;
         });
@@ -1030,9 +1177,9 @@
           </div>
           <div class="flex items-center justify-between text-xs tabular-nums">
             <span class="font-bold text-slate-200">${prop.statLabel} <span class="text-accent">${prop.line}</span></span>
-            <span class="font-bold ${m.edgePct >= 0 ? 'text-hit' : 'text-miss'}">${m.edgePct >= 0 ? '+' : ''}${m.edgePct.toFixed(1)}%</span>
+            <span class="font-bold ${m.edgePct==null ? "text-slate-400" : m.edgePct >= 0 ? 'text-hit' : 'text-miss'}">${edgeLabel(m)}</span>
           </div>
-          <button type="button" data-add-prop="${prop.id}" data-side="Over" class="btn-accent h-9 w-full rounded-xl text-xs">+ Add Over ${prop.line} (${BetIQ.formatAmerican(prop.overOdds)})</button>
+          <button type="button" data-add-prop="${prop.id}" data-side="${state.sortBy.startsWith('under')?'Under':'Over'}" class="btn-accent h-9 w-full rounded-xl text-xs">+ Add ${state.sortBy.startsWith('under')?'Under':'Over'} ${prop.line} (${m.quote?.origin||'fair'} ${BetIQ.formatAmerican(state.sortBy.startsWith('under')?m.underOdds:m.overOdds)})</button>
         </div>
       `).join('');
 
@@ -1046,7 +1193,7 @@
               <div class="flex items-center gap-2">
                 <span class="inline-flex items-center gap-1 rounded-lg bg-accent/15 px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wide text-accent">
                   <i data-lucide="layers" class="h-3 w-3" aria-hidden="true"></i>
-                  Same-Game Prop Bundle
+                  Same-Game Simulation
                 </span>
                 <span class="text-[11px] font-semibold text-slate-400">${bundle.league} • ${bundle.matchup}</span>
               </div>
@@ -1114,7 +1261,7 @@
                     </p>
                     <div class="mt-1 hidden sm:flex items-center gap-2 text-[11px] tabular-nums">
                       <span class="text-slate-400">Proj <strong class="text-accent">${prop.projected}</strong></span>
-                      <span class="font-bold ${edgeGood ? 'text-hit' : edgeBad ? 'text-miss' : 'text-slate-400'}">${m.edgePct >= 0 ? '+' : ''}${m.edgePct.toFixed(1)}%</span>
+                      <span class="font-bold ${edgeGood ? 'text-hit' : edgeBad ? 'text-miss' : 'text-slate-400'}">${edgeLabel(m)}</span>
                       <div class="flex h-4 w-16 items-end gap-[2px] ml-1" aria-hidden="true">${barsHtml}</div>
                     </div>
                   </div>
@@ -1131,7 +1278,7 @@
                 <div class="flex sm:hidden items-center gap-2 text-[11px] tabular-nums">
                   <div>
                     <div class="text-slate-400">Proj <strong class="text-accent">${prop.projected}</strong></div>
-                    <div class="font-bold ${edgeGood ? 'text-hit' : edgeBad ? 'text-miss' : 'text-slate-400'}">${m.edgePct >= 0 ? '+' : ''}${m.edgePct.toFixed(1)}% Edge</div>
+                    <div class="font-bold ${edgeGood ? 'text-hit' : edgeBad ? 'text-miss' : 'text-slate-400'}">${edgeLabel(m)}</div>
                   </div>
                   <div class="flex h-5 w-14 items-end gap-[2px]" aria-hidden="true">${barsHtml}</div>
                 </div>
@@ -1144,11 +1291,11 @@
                 <div class="flex items-center gap-1.5">
                   <button type="button" data-add-prop="${prop.id}" data-side="Over" class="min-h-[42px] sm:min-h-[44px] min-w-[68px] rounded-xl border px-2.5 py-1 text-center text-xs font-extrabold tabular-nums transition-all ${inSlipOver ? 'btn-accent border-accent' : 'pill-glow-hit text-emerald-200 hover:brightness-110'}">
                     <div>O ${prop.line}</div>
-                    <div class="font-mono text-[10px] opacity-90">${BetIQ.formatAmerican(prop.overOdds)}</div>
+                    <div class="font-mono text-[10px] opacity-90">${marketPrice(prop,m.line,'Over')?.origin||'fair'} ${BetIQ.formatAmerican(m.overOdds)}</div>
                   </button>
                   <button type="button" data-add-prop="${prop.id}" data-side="Under" class="min-h-[42px] sm:min-h-[44px] min-w-[68px] rounded-xl border px-2.5 py-1 text-center text-xs font-extrabold tabular-nums transition-all ${inSlipUnder ? 'btn-accent border-accent' : 'border-line bg-elevated/90 text-slate-200 hover:border-slate-500'}">
                     <div>U ${prop.line}</div>
-                    <div class="font-mono text-[10px] opacity-90">${BetIQ.formatAmerican(prop.underOdds)}</div>
+                    <div class="font-mono text-[10px] opacity-90">${marketPrice(prop,m.line,'Under')?.origin||'fair'} ${BetIQ.formatAmerican(m.underOdds)}</div>
                   </button>
                 </div>
               </div>
@@ -1165,7 +1312,7 @@
       if (!prop) return;
       state.selectedPropId = prop.id;
       state.selectedAltLine = prop.line;
-      state.selectedSide = 'Over';
+      state.selectedSide = state.sortBy.startsWith('under')?'Under':'Over';
       document.getElementById('player-sheet-overlay').classList.remove('hidden');
       renderPlayerDetail();
       if (window.lucide) lucide.createIcons();
@@ -1236,14 +1383,15 @@
           <div class="grid grid-cols-2 gap-2.5">
             <button type="button" data-detail-side="Over" class="flex min-h-[48px] items-center justify-between rounded-xl border px-3.5 text-sm font-extrabold tabular-nums transition-all ${side === 'Over' ? 'pill-glow-hit text-emerald-100' : 'border-line bg-surface text-slate-300'}">
               <span>Over ${activeLine}</span>
-              <span class="font-mono">${BetIQ.formatAmerican(m.overOdds)}</span>
+              <span class="font-mono">${marketPrice(prop,m.line,'Over')?.origin||'fair'} ${BetIQ.formatAmerican(m.overOdds)}</span>
             </button>
             <button type="button" data-detail-side="Under" class="flex min-h-[48px] items-center justify-between rounded-xl border px-3.5 text-sm font-extrabold tabular-nums transition-all ${side === 'Under' ? 'pill-glow-accent text-teal-100' : 'border-line bg-surface text-slate-300'}">
               <span>Under ${activeLine}</span>
-              <span class="font-mono">${BetIQ.formatAmerican(m.underOdds)}</span>
+              <span class="font-mono">${marketPrice(prop,m.line,'Under')?.origin||'fair'} ${BetIQ.formatAmerican(m.underOdds)}</span>
             </button>
           </div>
 
+          ${prop.forecastId?marketPanel(prop,m,side):""}
           <!-- KPI Strip (Hit Rate Ring + Projected + Edge + Fair Odds) -->
           <div class="grid grid-cols-3 gap-2 tabular-nums">
             <div class="rounded-xl border border-line bg-surface p-2.5 flex items-center gap-2">
@@ -1259,8 +1407,8 @@
               <div class="text-[10px] text-slate-400">L10 Avg ${m.avg10}</div>
             </div>
             <div class="rounded-xl border border-line bg-surface p-2.5">
-              <div class="text-[10px] text-slate-400">Model Edge</div>
-              <div class="text-sm font-extrabold ${m.edgePct >= 0 ? 'text-hit' : 'text-miss'}">${m.edgePct >= 0 ? '+' : ''}${m.edgePct.toFixed(1)}%</div>
+              <div class="text-[10px] text-slate-400">Market edge</div>
+              <div class="text-sm font-extrabold ${m.edgePct==null ? "text-slate-400" : m.edgePct >= 0 ? 'text-hit' : 'text-miss'}">${edgeLabel(m)}</div>
               <div class="text-[10px] text-slate-400 font-mono">Fair ${BetIQ.formatAmerican(m.fairOdds)}</div>
             </div>
           </div>
@@ -1327,14 +1475,14 @@
 
     function renderDetailChart(prop, activeLine, side) {
       const canvas = document.getElementById('detail-bar-chart');
-      if (!canvas) return;
+      if (!canvas || !window.Chart) return;
       if (detailChart) { detailChart.destroy(); detailChart = null; }
 
       const games = prop.games.slice(-state.lookback);
       const values = games.map((g) => g.val);
       const labels = games.map((g) => {
         const hit = side === 'Over' ? g.val > activeLine : g.val < activeLine;
-        return [g.opp.replace('vs ', '').replace('@ ', '@'), hit ? 'W' : 'L'];
+        return [g.opp.replace('vs ', '').replace('@ ', '@'), g.val===activeLine?'Push':hit ? 'W' : 'L'];
       });
 
       const ctx2d = canvas.getContext('2d');
@@ -1481,7 +1629,7 @@
             </button>
           </div>
           <div class="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-            <span class="text-slate-400">Model Prob <strong class="text-slate-100">${(leg.trueProb * 100).toFixed(1)}%</strong></span>
+            <span class="text-slate-400">${leg.priceSource||"unconfirmed"} · ${leg.unmatched?"Placeholder":"Model"} Prob <strong class="text-slate-100">${(leg.trueProb * 100).toFixed(1)}%</strong></span>
             <label class="flex items-center gap-1.5 text-slate-400">
               <span>Odds</span>
               <input type="number" step="1" value="${leg.odds}" data-edit-odds="${leg.legKey}" class="w-16 rounded-lg border border-line bg-surface px-2 py-1 text-right font-mono text-xs font-bold text-slate-100" />
@@ -1513,7 +1661,7 @@
             <div class="rounded-xl border border-line bg-canvas/90 p-2.5 text-[11px] space-y-1 tabular-nums">
               <div class="flex justify-between"><span class="text-slate-400">10K Sim Joint Prob</span><strong class="text-accent">${(state.lastSimResult.simProb * 100).toFixed(2)}% (x${state.lastSimResult.lift.toFixed(2)} lift)</strong></div>
               <div class="flex justify-between"><span class="text-slate-400">Sim Fair Odds</span><strong class="font-mono text-white">${BetIQ.formatAmerican(state.lastSimResult.fairAm)}</strong></div>
-              <div class="flex justify-between"><span class="text-slate-400">Simulated EV</span><strong class="${state.lastSimResult.simEv >= 0 ? 'text-hit' : 'text-miss'}">${state.lastSimResult.simEv >= 0 ? '+' : ''}$${state.lastSimResult.simEv.toFixed(2)} (${state.lastSimResult.simEvPct >= 0 ? '+' : ''}${state.lastSimResult.simEvPct.toFixed(1)}%)</strong></div>
+              <div class="flex justify-between"><span class="text-slate-400">Hypothetical EV</span><strong class="${state.lastSimResult.simEv >= 0 ? 'text-hit' : 'text-miss'}">${state.lastSimResult.simEv >= 0 ? '+' : ''}$${state.lastSimResult.simEv.toFixed(2)} (${state.lastSimResult.simEvPct >= 0 ? '+' : ''}${state.lastSimResult.simEvPct.toFixed(1)}%)</strong></div>
             </div>` : ''}
         </div>` : '';
 
@@ -1525,13 +1673,14 @@
         <div class="glass-card rounded-2xl p-4 space-y-4">
           <div class="flex items-center justify-between">
             <div>
-              <h2 class="text-lg font-extrabold italic text-white">Bet Slip</h2>
+              <h2 class="text-lg font-extrabold italic text-white">Bet Slip</h2>${pricedSingle()?"":"<p class='text-xs text-warn'>Simulation only · confirm prices and payout with your book. Unmatched legs use a placeholder.</p>"}
               <p class="text-[11px] text-slate-400">${ev.legCount} ${ev.legCount === 1 ? 'Single' : ev.hasSgp ? 'Leg SGP / Parlay' : 'Leg Parlay'}</p>
             </div>
             <button type="button" data-clear-slip class="text-xs font-bold text-slate-400 hover:text-miss">Clear All</button>
           </div>
 
           <div class="space-y-2 max-h-72 overflow-y-auto pr-0.5">${legsHtml}</div>
+          ${state.slip.some(l=>l.scanned && l.explicitPrice)?`<div class="text-xs space-y-2"><label>Confirm scanned prices are current<input data-scan-book placeholder="Book" class="w-full bg-canvas p-2"></label><button type="button" class="text-accent" data-import-prices>Save matched prices as manual quotes</button></div>`:''}
           ${sgpBanner}
 
           <div class="rounded-2xl border border-line bg-surface p-3 space-y-2.5">
@@ -1548,7 +1697,7 @@
                 ${promoOptions}
               </select>
             </div>
-            ${state.promoType !== 'none' ? `
+            ${pricedSingle() && state.promoType !== 'none' ? `
               <div class="flex items-center justify-between text-[11px] tabular-nums">
                 <span class="text-slate-400">Promo EV Lift</span>
                 <span class="font-bold ${ev.evLift >= 1 ? 'text-hit' : 'text-warn'}">${ev.evLift >= 0 ? '+' : ''}$${ev.evLift.toFixed(2)} (${ev.evLift >= 1 ? 'Use Promo' : 'Save Promo'})</span>
@@ -1558,9 +1707,9 @@
           <div class="space-y-2">
             <div class="flex items-center justify-between text-xs">
               <label class="font-bold text-slate-300">Stake ($)</label>
-              <button type="button" data-apply-kelly="${ev.kellyStake}" class="text-[11px] font-extrabold text-accent hover:underline tabular-nums">
+              ${pricedSingle()?`<button type="button" data-apply-kelly="${ev.kellyStake}" class="text-[11px] font-extrabold text-accent hover:underline tabular-nums">
                 25% Kelly: $${ev.kellyStake.toFixed(2)}
-              </button>
+              </button>`:""}
             </div>
             <input type="number" min="1" step="1" value="${state.stake}" data-stake-input class="h-11 w-full rounded-xl border border-line bg-canvas px-3 text-base font-extrabold text-slate-100 tabular-nums" />
             <div class="grid grid-cols-4 gap-1.5">
@@ -1576,8 +1725,8 @@
               <span class="text-2xl font-extrabold text-accent">$${ev.payout.toFixed(2)}</span>
             </div>
             <div class="flex items-center justify-between text-xs">
-              <span class="text-slate-400">Expected Value (EV)</span>
-              <span class="font-bold ${ev.finalEv >= 0 ? 'text-hit' : 'text-miss'}">${ev.finalEv >= 0 ? '+' : ''}$${ev.finalEv.toFixed(2)} (${ev.evPct >= 0 ? '+' : ''}${ev.evPct.toFixed(1)}%)</span>
+              ${pricedSingle()?`<span class="text-slate-400">Expected Value (EV)</span>
+              <span class="font-bold ${ev.finalEv >= 0 ? 'text-hit' : 'text-miss'}">${ev.finalEv >= 0 ? '+' : ''}$${ev.finalEv.toFixed(2)} (${ev.evPct >= 0 ? '+' : ''}${ev.evPct.toFixed(1)}%)</span>`:"EV unavailable"}
             </div>
           </div>
 
@@ -1781,6 +1930,8 @@
       state.activeNav = nav;
       const isFeed = nav === 'home' || nav === 'discover';
       document.getElementById('view-feed-shell').classList.toggle('hidden', !isFeed);
+      document.getElementById('performance').classList.toggle('hidden',nav!=='stats');
+      if(nav==='stats') performancePanel();
       document.getElementById('view-stats').classList.toggle('hidden', nav !== 'stats');
       document.getElementById('view-slip-mobile').classList.toggle('hidden', nav !== 'slip');
 
@@ -2051,11 +2202,11 @@
         const statLabel = m[4].trim();
         const odds = m[5] ? parseInt(m[5], 10) : -110;
         const id = 'scan_' + Date.now() + '_' + idx;
-        state.slip.push({
+        state.slip.push(matchScan({
           legKey: `${id}_${side}_${val}`, propId: id, playerId: 'scan_' + player.toLowerCase().replace(/\s+/g, '_'),
           player, team: '', headshot: '', league, gameId: matchup.toLowerCase().replace(/\s+/g, '_'),
-          matchup, statLabel, side, line: val, odds, trueProb: 0.54,
-        });
+          matchup, statLabel, side, line: val, odds, trueProb: 0.5,
+        },Boolean(m[5])));
         added++;
       });
       if (added > 0) {
@@ -2212,6 +2363,8 @@
           // yesterday's games after a successful but empty refresh is misleading.
           state.games = data.games;
           state.props = data.props;
+          state.props.forEach(p=>applyQuotes(p,p.quotes||[]));
+          if(state.selectedPropId && !state.props.some(p=>p.id===state.selectedPropId)) closePlayerDetail();
           const feedErrors = Array.isArray(data.feedErrors) ? data.feedErrors : [];
           const status = document.getElementById('feed-status-label');
           if (feedErrors.length) {
@@ -2302,7 +2455,7 @@
         fd.append('file', file);
         const res = await API_BRIDGE.request('/api/scan-slip/image', { method: 'POST', body: fd });
         if (res.legs && res.legs.length) {
-          res.legs.forEach((l) => state.slip.push(l));
+          res.legs.forEach(l=>state.slip.push(matchScan({...l,league:document.getElementById('scan-league').value},l.explicitPrice)));
           state.lastSimResult = null;
           persistState();
           document.getElementById('modal-scan').classList.add('hidden');
@@ -2355,6 +2508,20 @@
     if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
     }
+    setInterval(()=>{
+      const now=Date.now();
+      const changed=state.props.some(p=>Date.parse(p.startTime)<=now || p.quotes?.some(q=>now-q.observed*1000>=900000 && !q.expired));
+      if(!pricedSingle() && document.querySelector('[data-apply-kelly]')) renderSlip();
+      if(changed){
+        state.props=state.props.filter(p=>Date.parse(p.startTime)>now);
+        state.props.forEach(p=>{
+          p.quotes.forEach(q=>q.expired=now-q.observed*1000>=900000);
+          applyQuotes(p,p.quotes);
+        });
+        if(state.selectedPropId && !state.props.some(p=>p.id===state.selectedPropId)) closePlayerDetail();
+        renderAll();
+      }
+    },10000);
     API_BRIDGE.init();
   </script>
 </body>

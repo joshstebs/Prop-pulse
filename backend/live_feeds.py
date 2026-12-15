@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 import db
+import forecast
+import grading
 from schedule_fallback import ET, fallback_schedule
 from nflverse_provider import build_nflverse, rows as nflverse_rows
 
@@ -36,7 +38,7 @@ def _fetch_text(url: str, timeout: int = 10) -> str:
 
 
 def _bulk_rows(key, url, ttl, required):
-    cache_key = "bulk_nflverse_v1_" + key
+    cache_key = "bulk_nflverse_v2_" + key
     cached = db.get_cache(cache_key, max_age_seconds=ttl)
     if cached is not None and isinstance(cached.get("rows"), list):
         return cached["rows"]
@@ -46,7 +48,7 @@ def _bulk_rows(key, url, ttl, required):
     # Only retain fields actually needed by the adapter to bound SQLite size.
     extra = {"home_score", "away_score", "away_moneyline", "home_moneyline",
              "spread_line", "away_spread_odds", "home_spread_odds", "total_line",
-             "over_odds", "under_odds"} if key == "schedules" else set()
+             "over_odds", "under_odds"} if key == "schedules" else {"targets","carries","attempts","target_share","air_yards_share"}
     result = [{k: row.get(k, "") for k in set(required) | extra} for row in result]
     db.set_cache(cache_key, {"rows": result})
     return result
@@ -120,7 +122,7 @@ def _parse_gamelog(sport: str, league: str, athlete_id: str) -> list[dict[str, A
                     pts, reb, ast = g("points"), g("totalRebounds"), g("assists")
                     fg3_raw = str(d.get("threePointFieldGoalsMade-threePointFieldGoalsAttempted", "0-0"))
                     fg3 = float(fg3_raw.split("-")[0]) if "-" in fg3_raw else 0.0
-                    rows.append({"date": dt, "opp": f"{at_vs} {opp}", "PTS": pts, "REB": reb, "AST": ast, "PRA": pts + reb + ast, "3PM": fg3})
+                    rows.append({"date": dt, "opp": f"{at_vs} {opp}", "PTS": pts, "REB": reb, "AST": ast, "PRA": pts + reb + ast, "usage":mins,"3PM": fg3})
                 elif league == "nfl":
                     rows.append({
                         "date": dt,
@@ -242,7 +244,7 @@ def _bx_nba(day):
         opp = r.get("opponent_abbr","")
         if not name or not re.fullmatch("[A-Z]{2,4}",opp):
             continue
-        row = {"date":date.isoformat(),"opp":opp,"PTS":pts,"REB":reb,"AST":ast,"PRA":pts+reb+ast,"3PM":threes}
+        row = {"date":date.isoformat(),"opp":opp,"PTS":pts,"REB":reb,"AST":ast,"PRA":pts+reb+ast,"usage":forecast.minutes(r.get("min")),"3PM":threes}
         history.setdefault((team,name), {})[row["date"]] = (r.get("position"),row)
         selected[team] = max(date,selected.get(team,date))
     players = []
@@ -254,7 +256,7 @@ def _bx_nba(day):
         players.append(dict(id=pid, name=name, pos=re.sub("[^A-Z-]", "", entries[max(entries)][0] or "")[:6],
                             team=team, teamName=team, headshot="", injuryStatus="Unverified",
                             league="NBA", gameId=game["id"], matchup=game["matchup"],
-                            gameTime=game["time"], logs=[entries[d][1] for d in sorted(entries)[-10:]]))
+                            gameTime=game["time"], logs=[entries[d][1] for d in sorted(entries)]))
     return games, players
 
 
@@ -270,7 +272,7 @@ def _league_players(league, games, day):
         return [dict(id=f"{league}-{pid}", name=name, pos=re.sub("[^A-Z-]", "", pos or "")[:6],
                      team=team, teamName=team, headshot="", injuryStatus="Unverified",
                      league=league.upper(), gameId=game["id"], matchup=game["matchup"],
-                     gameTime=game["time"], logs=logs[-10:])]
+                     gameTime=game["time"], logs=logs)]
 
     if league == "nhl":
         base = "https://api-web.nhle.com/v1"
@@ -293,7 +295,7 @@ def _league_players(league, games, day):
                 opp = g["opponentAbbrev"]
                 if not re.fullmatch("[A-Z]{2,4}", opp):
                     continue
-                rows[date] = dict(date=date.isoformat(), opp=opp, SOG=int(g["shots"]), PTS=int(g["points"]))
+                rows[date] = dict(date=date.isoformat(), opp=opp, usage=forecast.minutes(g.get("toi")),home={"H":True,"R":False}.get(g.get("homeRoadFlag")), SOG=int(g["shots"]), PTS=int(g["points"]))
             name = p["firstName"]["default"] + " " + p["lastName"]["default"]
             return player(team, pid, name, p["positionCode"], [rows[d] for d in sorted(rows)])
         return _parallel(_parallel(teams, leaders), history)
@@ -330,7 +332,7 @@ def _league_players(league, games, day):
                 s = p["statistics"]
                 points, reb, ast = int(s["points"]), int(s["reboundsTotal"]), int(s["assists"])
                 row = {"date":date.isoformat(), "opp":opp, "PTS":points, "REB":reb,
-                       "AST":ast, "PRA":points+reb+ast, "3PM":int(s["threePointersMade"])}
+                       "AST":ast, "PRA":points+reb+ast, "home":side=="homeTeam","usage":forecast.minutes(s.get("minutes")),"3PM":int(s["threePointersMade"])}
                 rows.append((team, p["personId"], p["name"], p.get("position"), row))
         return rows
 
@@ -352,6 +354,8 @@ def _project(league, sport, athletes, all_props, source):
             logs = a.get("logs") or _parse_gamelog(sport, league, a["id"])
         except Exception:
             continue
+        history = sorted((g for g in logs if g.get("date") and g["date"] < datetime.now(ET).date().isoformat()),key=lambda g:g["date"])
+        logs = history[-10:]
         if len(logs) < 5:
             continue
 
@@ -399,12 +403,14 @@ def _project(league, sport, athletes, all_props, source):
                 "statsSource": source,
                 "projected": proj,
                 "std": round(std10, 2),
-                "games": [{"date": g["date"], "opp": g["opp"], "val": g[stat_key]} for g in logs],
+                "historyCount":len(history), "seasonMean": statistics.mean(g[stat_key] for g in history),
+                "games": [{"date": g["date"], "opp": g["opp"], "val": g[stat_key],
+                           "usage":g.get("usage"),"home":g.get("home",True if g["opp"].startswith("vs") else False if g["opp"].startswith("@") else None)} for g in logs],
             })
 
 def build_daily_props(include_out: bool = False, force_refresh: bool = False) -> dict[str, Any]:
     slate_date = datetime.now(ET).date()
-    cache_key = f"daily_props_v5_{slate_date.isoformat()}_out_{int(include_out)}"
+    cache_key = f"daily_props_v6_{slate_date.isoformat()}_out_{int(include_out)}"
     if not force_refresh:
         cached = db.get_cache(cache_key, max_age_seconds=300)
         if cached and cached.get("slateDate") == slate_date.isoformat():
@@ -496,9 +502,9 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
                 "id": ev.get("id"),
                 "league": league.upper(),
                 "matchup": short_name,
-                "time": status_detail,
+                "time": status_detail, "startTime":start.isoformat(),
             })
-            if index >= max_games:
+            if index >= max_games or start<=datetime.now(ET) or comp.get("status",{}).get("type",{}).get("state","pre")!="pre":
                 continue
             for c in comp.get("competitors", []):
                 t = c.get("team", {})
@@ -537,6 +543,7 @@ def build_daily_props(include_out: bool = False, force_refresh: bool = False) ->
         "games": all_games,
         "props": all_props,
     }
+    forecast.enrich(payload, datetime.now(ET))
     # Cache partial results briefly to avoid hammering an unavailable provider.
     db.set_cache(cache_key, payload)
     return payload
@@ -571,84 +578,13 @@ def auto_settle_pending_tickets() -> dict[str, Any]:
     if not tickets:
         return {"checked": 0, "settled": 0, "details": []}
 
-    league_sport = {"NBA": ("basketball", "nba"), "NFL": ("football", "nfl"), "NHL": ("hockey", "nhl")}
-    stat_label_to_keys = {
-        "Points": ["PTS"],
-        "Rebounds": ["REB"],
-        "Assists": ["AST"],
-        "Pts+Reb+Ast": ["PTS", "REB", "AST"],
-        "3-Pointers": ["3PT"],
-        "Shots on Goal": ["SOG"],
-        "Passing Yards": ["YDS"],
-        "Rushing Yards": ["YDS"],
-        "Receiving Yards": ["YDS"],
-        "Receptions": ["REC"],
-    }
-
-    summary_cache: dict[str, dict[str, Any]] = {}
-    settled_details = []
-
+    lookup = grading.Results(_fetch_json, _bulk_rows)
+    details = []
     for ticket in tickets:
-        leg_outcomes = []
-        for leg in ticket.get("legs", []):
-            lg = (leg.get("league") or "").upper()
-            gid = str(leg.get("gameId") or "")
-            if lg not in league_sport or not gid.isdigit():
-                leg_outcomes.append("pending")
-                continue
-            sport, league = league_sport[lg]
-            cache_k = f"{league}_{gid}"
-            if cache_k not in summary_cache:
-                try:
-                    summary_cache[cache_k] = _fetch_json(
-                        f"https://site.api.espn.com/apis/site/v2/sports/{sport}/{league}/summary?event={gid}",
-                        timeout=8,
-                    )
-                except Exception:
-                    summary_cache[cache_k] = {}
-
-            summ = summary_cache[cache_k]
-            comp = summ.get("header", {}).get("competitions", [{}])[0]
-            completed = comp.get("status", {}).get("type", {}).get("completed", False)
-            if not completed:
-                leg_outcomes.append("pending")
-                continue
-
-            # Search player in boxscore
-            target_name = (leg.get("player") or "").strip().lower()
-            found_val = None
-            for team_box in summ.get("boxscore", {}).get("players", []):
-                for cat in team_box.get("statistics", []):
-                    labels = cat.get("labels", [])
-                    for ath_entry in cat.get("athletes", []):
-                        aname = (ath_entry.get("athlete", {}).get("displayName") or "").strip().lower()
-                        if aname == target_name:
-                            stats = ath_entry.get("stats", [])
-                            if len(stats) == len(labels):
-                                smap = dict(zip(labels, stats))
-                                keys = stat_label_to_keys.get(leg.get("statLabel"), [])
-                                if keys and all(k in smap for k in keys):
-                                    total = 0.0
-                                    for k in keys:
-                                        raw_v = str(smap[k]).split("-")[0]
-                                        try:
-                                            total += float(raw_v)
-                                        except Exception:
-                                            pass
-                                    found_val = total
-            if found_val is None:
-                leg_outcomes.append("pending")
-            else:
-                line = float(leg.get("line", 0))
-                side = leg.get("side", "Over")
-                hit = (found_val > line) if side == "Over" else (found_val < line)
-                leg_outcomes.append("won" if hit else "lost")
-
-        if "lost" in leg_outcomes:
-            res = db.settle_ticket(ticket["id"], "lost")
-            settled_details.append({"id": ticket["id"], "status": "lost", "profit": res["profit"] if res else 0})
-        elif leg_outcomes and all(o == "won" for o in leg_outcomes):
-            res = db.settle_ticket(ticket["id"], "won")
-            settled_details.append({"id": ticket["id"], "status": "won", "profit": res["profit"] if res else 0})
-
-    return {"checked": len(tickets), "settled": len(settled_details), "details": settled_details}
+        legs = ticket["legs"]
+        outcomes = [grading.grade(leg,lookup.value(leg)) for leg in legs]
+        outcome = grading.combine(outcomes)
+        if outcome:
+            res = db.settle_ticket(ticket["id"], outcome)
+            details.append(dict(id=ticket["id"], status=outcome, profit=res["profit"] if res else 0))
+    return {"checked":len(tickets),"settled":len(details),"details":details}

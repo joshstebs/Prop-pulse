@@ -39,4 +39,4 @@ jobs:
         run: |
           python -m compileall -q backend
           cd backend
-          python -m unittest test_schedule_fallback test_keyless_providers -v
+          python -m unittest test_schedule_fallback test_keyless_providers test_research -v

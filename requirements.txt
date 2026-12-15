@@ -5,3 +5,6 @@ python-multipart>=0.0.9
 requests>=2.31.0
 scipy>=1.11.0
 tzdata>=2025.2
+
+Pillow>=10.3
+pytesseract>=0.3.13

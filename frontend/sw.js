@@ -1,4 +1,4 @@
-const CACHE_NAME = 'proppulse-shell-v2';
+const CACHE_NAME = 'proppulse-shell-v3';
 const SHELL_ASSETS = ['/', '/manifest.json', '/icon-192.png'];
 
 self.addEventListener('install', (event) => {

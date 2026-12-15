@@ -14,13 +14,14 @@ import secrets
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 import db
 import live_feeds
+import research
 from open_model_reference import parse_model_reference
 from exchange_reference import parse_exchange_reference, URL as EXCHANGE_URL, ATTRIBUTION as EXCHANGE_CREDIT
 from datetime import datetime
@@ -30,6 +31,7 @@ import slip_scanner
 from engines import promo_engine
 
 db.init_db()
+research.init()
 
 app = FastAPI(title="PropPulse API", version="2.0.0")
 app.add_middleware(
@@ -73,6 +75,8 @@ class SettingsUpdate(BaseModel):
 
 
 class SlipLeg(BaseModel):
+    slateDate: str = ""
+    priceSource: str = "model"
     legKey: str = ""
     propId: str = ""
     playerId: str = ""
@@ -176,10 +180,12 @@ def unlock(req: UnlockRequest):
 
 @app.get("/api/props/daily", dependencies=[Depends(verify_access)])
 def get_daily_props(
+    background: BackgroundTasks,
     include_out: bool = Query(default=False),
     force_refresh: bool = Query(default=False),
 ):
-    return live_feeds.build_daily_props(include_out=include_out, force_refresh=force_refresh)
+    background.add_task(research.settle,live_feeds._fetch_json,live_feeds._bulk_rows)
+    return research.capture(live_feeds.build_daily_props(include_out=include_out, force_refresh=force_refresh))
 
 
 # ── Phase 2: Slip Scanner & Optional Odds API ───────────────────────────────
@@ -301,3 +307,21 @@ def simulate_sgp(req: SimulateSgpRequest):
         book_void_rule=req.bookVoidRule,
         n_trials=min(25000, max(1000, req.nTrials)),
     )
+
+
+@app.post("/api/market", dependencies=[Depends(verify_access)])
+def add_quote(q: dict):
+    with db._connect() as c:
+        try:
+            key = q["forecast"]
+            if not isinstance(key,str):
+                raise ValueError
+            research.store_quote(c,key,q,datetime.now().timestamp(),"manual")
+            return {"quotes":research.quotes(c,key)}
+        except (ValueError,KeyError,AttributeError,TypeError,OverflowError) as exc:
+            raise HTTPException(422,"Check book, price, line and quote time") from exc
+
+
+@app.get("/api/performance", dependencies=[Depends(verify_access)])
+def performance():
+    return {"rows":research.summary()}

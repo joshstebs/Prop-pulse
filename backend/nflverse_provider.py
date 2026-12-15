@@ -82,6 +82,11 @@ def build_nflverse(slate_date, now, fetch_text, cached_rows):
         except Exception as exc:
             warnings.append('Player history or roster unavailable for '+gid)
             continue
+        volumes = {}
+        for row in stats:
+            for field in ("attempts","targets","carries"):
+                k = row["game_id"],row["team"],field
+                volumes[k] = volumes.get(k,0)+(number(row.get(field)) or 0)
         active = {}
         for r in roster:
             if r["week"] == str(week) and r["team"] in (away, home) and r["status"].upper() in ("ACT","ACTIVE"):
@@ -123,13 +128,18 @@ def build_nflverse(slate_date, now, fetch_text, cached_rows):
                 for r,v in zip(recent,values):
                     h = historical[r["game_id"]]
                     opp = h["home_team"] if r["team"]==h["away_team"] else h["away_team"]
-                    logs.append({"date":h["gameday"],"opp":safe(opp),"val":v})
+                    field = {"PASS_YDS":"attempts","RUSH_YDS":"carries"}.get(key,"targets")
+                    total = volumes[r["game_id"],r["team"],field]
+                    n = number(r.get(field))
+                    logs.append({"date":h["gameday"],"opp":safe(opp),"val":v,
+                                 "home":r["team"]==h["home_team"],
+                                 "usage":n/total if total and n is not None else None})
                 props.append({"id":f"nflverse_{gid}_{pid}_{key}","playerId":"nflverse:"+pid,
                               "player":name,"pos":latest["position"],"team":team,"teamName":team,"headshot":"",
                               "injuryStatus":"Game-day availability unverified","league":"NFL","gameId":item["id"],
                               "matchup":item["matchup"],"gameTime":item["time"],"statKey":key,"statLabel":label,
                               "line":line,"overOdds":american(p),"underOdds":american(1-p),
                               "projected":round(.6*avg+.4*statistics.mean(values[-5:]),1),"std":round(std,2),
-                              "games":logs,"statsSource":"nflverse","oddsKind":"model_estimate",
+                              "historyCount":len(entries), "seasonMean":statistics.mean(x for r in entries.values() if (x:=number(r[STATS[key]])) is not None),"games":logs,"statsSource":"nflverse","oddsKind":"model_estimate",
                               "attribution":CREDIT})
     return games, props, warnings
