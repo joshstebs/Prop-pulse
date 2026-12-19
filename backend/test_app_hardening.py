@@ -1,10 +1,15 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+import db
+
+# Point storage at a throwaway file even if db was imported earlier in the run,
+# so importing app (which initialises the database) never touches data/proppulse.db.
 _TMP = tempfile.TemporaryDirectory()
-os.environ.setdefault("PROPPULSE_DB_PATH", os.path.join(_TMP.name, "test.db"))
+db.DEFAULT_DB_PATH = Path(_TMP.name) / "test.db"
 
 try:
     from fastapi.testclient import TestClient
