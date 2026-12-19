@@ -41,6 +41,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+MAX_SLIP_IMAGE_BYTES = 10 * 1024 * 1024
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = ROOT_DIR / "frontend"
 
@@ -171,7 +173,8 @@ def unlock(req: UnlockRequest):
     code = os.environ.get("PROPPULSE_PASSCODE", "").strip()
     if not code:
         return {"unlocked": True, "token": ""}
-    if not hmac.compare_digest(req.passcode.strip(), code):
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str input.
+    if not hmac.compare_digest(req.passcode.strip().encode("utf-8"), code.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid passcode")
     return {"unlocked": True, "token": _expected_token()}
 
@@ -198,7 +201,9 @@ def scan_slip_text(req: ScanTextRequest):
 
 @app.post("/api/scan-slip/image", dependencies=[Depends(verify_access)])
 async def scan_slip_image(file: UploadFile = File(...)):
-    raw = await file.read()
+    raw = await file.read(MAX_SLIP_IMAGE_BYTES + 1)
+    if len(raw) > MAX_SLIP_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail="Screenshot is too large (10 MB max)")
     return slip_scanner.scan_slip_image_bytes(raw, content_type=file.content_type or "image/png")
 
 
@@ -247,8 +252,12 @@ def get_exchange_reference(league: str = Query(default="nfl", pattern="^(nba|nfl
 
 
 @app.get("/api/odds/live", dependencies=[Depends(verify_access)])
-def get_optional_live_odds(sport: str = Query(default="basketball_nba")):
-    return live_feeds.fetch_optional_odds_api(sport_key=sport)
+def get_optional_live_odds(sport: str = Query(default="basketball_nba", pattern=r"^[a-z0-9_]{2,64}$")):
+    # The sport key is placed in the provider URL path, so only plain sport keys are accepted.
+    try:
+        return live_feeds.fetch_optional_odds_api(sport_key=sport)
+    except (OSError, ValueError):
+        raise HTTPException(status_code=502, detail="Odds provider unavailable")
 
 
 # ── Phase 3: Persistent Tickets, Settings, Auto-Settle & Monte Carlo SGP ────
